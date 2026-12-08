@@ -24,6 +24,12 @@ _PS = (
     "-ExecutionPolicy", "Bypass", "-Command",
 )
 
+# ``WmiMonitorBrightness`` sometimes reports 0 although the panel is clearly on
+# (observed on this laptop after the display had been asleep). Restoring that
+# number later would turn the backlight off, so anything below this is treated
+# as "no trustworthy reading" and the backlight path stays off.
+MIN_SANE_BRIGHTNESS = 8
+
 
 def _run(script: str, timeout: float = 15.0) -> str | None:
     try:
@@ -76,13 +82,16 @@ class Backlight:
         self._last: int | None = None
 
     def start(self) -> bool:
-        self._orig = read_brightness()
-        self.available = self._orig is not None
-        if self.available:
-            log.info("背光控制可用（当前 %d%%）", self._orig)
-        else:
-            log.info("无法读取背光亮度，省电调暗不可用")
-        return self.available
+        original = read_brightness()
+        if original is None or original < MIN_SANE_BRIGHTNESS:
+            log.info(
+                "读不到可信的背光亮度（%s），省电调暗不可用", original
+            )
+            return False
+        self._orig = original
+        self.available = True
+        log.info("背光控制可用（当前 %d%%）", original)
+        return True
 
     def dim(self) -> None:
         if not self.available:
@@ -94,7 +103,7 @@ class Backlight:
         # brightness with the Fn keys since the program started, and restoring
         # a stale startup value later would overwrite their choice.
         current = read_brightness()
-        if current is None:
+        if current is None or current < MIN_SANE_BRIGHTNESS:
             return
         with self._lock:
             self._orig = current

@@ -272,6 +272,7 @@ presence-screen/
 
 ```bash
 .venv\Scripts\python.exe tests\models_test.py        # 模型下载：校验和、断点、取消（本地假服务器，不联网）
+.venv\Scripts\python.exe tests\backlight_test.py     # 背光安全：WMI 读到 0% 时绝不把屏幕调黑
 .venv\Scripts\python.exe tests\ui_test.py            # 设置面板真实点击，验证即时生效+落盘
 .venv\Scripts\python.exe tests\preview_test.py        # 预览窗口（含判定椭圆）能否正常开/关
 .venv\Scripts\python.exe tests\e2e_autorestore.py     # 人脸出现是否自动恢复
