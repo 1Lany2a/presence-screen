@@ -1,0 +1,7 @@
+# Runtime dependencies of presence-screen.
+# Pinned to the versions this project was developed and measured against.
+numpy==2.5.5
+opencv-python==5.1.0.95
+onnxruntime==1.32.0
+pystray==0.19.5
+pillow==13.0.0

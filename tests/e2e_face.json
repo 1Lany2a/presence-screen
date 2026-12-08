@@ -1,0 +1,38 @@
+{
+  "camera": {
+    "index": 0,
+    "backend": "msmf",
+    "width": 640,
+    "height": 480,
+    "fps": 5,
+    "reopen_delay_sec": 3.0
+  },
+  "detector": {
+    "mode": "face",
+    "model": "models/yolo26n.onnx",
+    "confidence": 0.35,
+    "imgsz": 640,
+    "interval_sec": 0.5,
+    "min_box_area_ratio": 0.0,
+    "face": {
+      "model": "models/face_detection_yunet_2023mar.onnx",
+      "score": 0.6,
+      "max_yaw_dev": 0.35,
+      "min_width_px": 48
+    }
+  },
+  "behavior": {
+    "absence_seconds": 5.0,
+    "startup_grace_seconds": 3.0,
+    "camera_error_grace_seconds": 8.0,
+    "min_off_interval_seconds": 10.0,
+    "input_guard_seconds": 2.0,
+    "roi": null,
+    "prevent_system_sleep": false
+  },
+  "app": {
+    "log_level": "DEBUG",
+    "log_file": "logs/e2e.log",
+    "verify_display_state": true
+  }
+}

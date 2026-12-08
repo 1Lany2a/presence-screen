@@ -1,0 +1,175 @@
+"""Smooth screen dimming through the display gamma ramp.
+
+The Windows gamma ramp is a per-channel lookup table applied by the GPU after
+compositing. Scaling it uniformly dims the whole picture without touching the
+backlight -- it works on every monitor (unlike DDC/CI brightness, which this
+laptop's panel does not expose) and costs ~2 ms per update, so a fade can be
+animated smoothly.
+
+Safety: a crash while the screen is dimmed would leave the user staring at a
+dark desktop, so the ramp captured at startup is written to
+``runtime/gamma_backup.json``. On the next start that file is restored before
+anything else, and a clean exit deletes it.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+_gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+
+class _RAMP(ctypes.Structure):
+    _fields_ = [
+        ("red", wintypes.WORD * 256),
+        ("green", wintypes.WORD * 256),
+        ("blue", wintypes.WORD * 256),
+    ]
+
+
+_gdi32.GetDeviceGammaRamp.argtypes = [wintypes.HDC, ctypes.POINTER(_RAMP)]
+_gdi32.GetDeviceGammaRamp.restype = wintypes.BOOL
+_gdi32.SetDeviceGammaRamp.argtypes = [wintypes.HDC, ctypes.POINTER(_RAMP)]
+_gdi32.SetDeviceGammaRamp.restype = wintypes.BOOL
+_user32.GetDC.argtypes = [wintypes.HWND]
+_user32.GetDC.restype = wintypes.HDC
+_user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+
+MIN_FACTOR = 0.25  # never go near black: the desktop must stay readable
+
+
+def read_ramp() -> list[int] | None:
+    """Current gamma ramp as 768 ints (r 256, g 256, b 256), or None."""
+    ramp = _RAMP()
+    hdc = _user32.GetDC(None)
+    if not hdc:
+        return None
+    try:
+        if not _gdi32.GetDeviceGammaRamp(hdc, ctypes.byref(ramp)):
+            return None
+        return list(ramp.red) + list(ramp.green) + list(ramp.blue)
+    finally:
+        _user32.ReleaseDC(None, hdc)
+
+
+def write_ramp(values: list[int]) -> bool:
+    if len(values) != 768:
+        return False
+    ramp = _RAMP()
+    for i in range(256):
+        ramp.red[i] = max(0, min(65535, int(values[i])))
+        ramp.green[i] = max(0, min(65535, int(values[256 + i])))
+        ramp.blue[i] = max(0, min(65535, int(values[512 + i])))
+    hdc = _user32.GetDC(None)
+    if not hdc:
+        return False
+    try:
+        return bool(_gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp)))
+    finally:
+        _user32.ReleaseDC(None, hdc)
+
+
+class Brightness:
+    """Software dimmer with animated fades and crash-safe restore."""
+
+    def __init__(self, state_path: Path | None = None) -> None:
+        self.state_path = state_path
+        self.available = False
+        self._orig: list[int] | None = None
+        self._factor = 1.0
+        self._lock = threading.Lock()
+        self._anim = 0
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self) -> bool:
+        """Restore a previous crashed state, then capture the current ramp."""
+        if self.state_path is not None and self.state_path.exists():
+            try:
+                saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+                ramp = saved.get("ramp")
+                if isinstance(ramp, list) and len(ramp) == 768:
+                    write_ramp([int(v) for v in ramp])
+                    log.info("已恢复上次异常退出前的屏幕亮度")
+            except (OSError, ValueError, TypeError):
+                log.warning("读取遗留亮度备份失败", exc_info=True)
+        self._orig = read_ramp()
+        if self._orig is None:
+            log.info("显示器不支持 gamma 调节，亮度渐变不可用")
+            return False
+        self.available = True
+        self._write_backup()
+        return True
+
+    def stop(self) -> None:
+        """Restore the original ramp and drop the crash marker."""
+        self.set(1.0)
+        if self.state_path is not None:
+            try:
+                self.state_path.unlink()
+            except OSError:
+                pass
+
+    # -- public ------------------------------------------------------------
+    @property
+    def factor(self) -> float:
+        return self._factor
+
+    def set(self, factor: float) -> None:
+        """Apply a brightness factor immediately (1.0 = untouched)."""
+        with self._lock:
+            self._factor = max(MIN_FACTOR, min(1.0, float(factor)))
+            orig = self._orig
+            current = self._factor
+        if orig is None:
+            return
+        write_ramp([min(65535, int(v * current)) for v in orig])
+
+    def fade_to(self, target: float, milliseconds: int) -> None:
+        """Animate towards ``target``; a newer fade cancels the running one."""
+        target = max(MIN_FACTOR, min(1.0, float(target)))
+        if milliseconds <= 0 or not self.available:
+            self.set(target)
+            return
+        with self._lock:
+            self._anim += 1
+            token = self._anim
+            start_factor = self._factor
+        threading.Thread(
+            target=self._animate,
+            args=(token, start_factor, target, max(16, int(milliseconds))),
+            name="brightness-fade",
+            daemon=True,
+        ).start()
+
+    # -- internals ---------------------------------------------------------
+    def _animate(self, token: int, start: float, target: float, ms: int) -> None:
+        began = time.monotonic()
+        while True:
+            with self._lock:
+                if token != self._anim:
+                    return  # superseded by a newer fade
+            t = min(1.0, (time.monotonic() - began) * 1000.0 / ms)
+            self.set(start + (target - start) * t)
+            if t >= 1.0:
+                return
+            time.sleep(0.018)
+
+    def _write_backup(self) -> None:
+        if self.state_path is None or self._orig is None:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(
+                json.dumps({"ramp": self._orig}), encoding="utf-8"
+            )
+        except OSError:
+            log.debug("无法写入亮度备份", exc_info=True)
