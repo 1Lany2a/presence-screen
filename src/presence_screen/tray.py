@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 from typing import Callable
 
 import pystray
 from PIL import Image, ImageDraw
 
-from . import screen
 from .controller import PresenceController, State
 
 log = logging.getLogger(__name__)
@@ -18,6 +16,7 @@ log = logging.getLogger(__name__)
 _COLORS = {
     State.PRESENT: (46, 204, 113),
     State.ABSENT: (241, 196, 15),
+    State.CONCEALING: (241, 196, 15),
     State.HIDDEN: (110, 110, 110),
     State.DISARMED: (231, 76, 60),
     State.STARTING: (52, 152, 219),
@@ -193,19 +192,7 @@ class Tray:
         if self.dry_run:
             log.info("[dry-run] 托盘请求立即遮盖，未执行")
             return
-        if self.controller.action in ("blur", "distance"):
-            overlay = self.controller.overlay
-            if overlay is not None and overlay.show():
-                log.info("托盘自检：已模糊，3 秒后恢复")
-                threading.Timer(3.0, overlay.hide).start()
-            else:
-                log.warning("托盘自检：模糊遮罩显示失败")
-            return
-        if screen.monitor_off():
-            log.info("托盘自检：已关屏，3 秒后自动唤醒")
-            threading.Timer(3.0, screen.wake_display).start()
-        else:
-            log.warning("托盘自检：关屏广播失败")
+        self.controller.request_cover_test()
 
     def _open_logs(self) -> None:
         try:

@@ -11,16 +11,18 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
 
 from presence_screen import blur as blur_mod  # noqa: E402
 
 
-def check_frames(overlay, grabs: dict, real_grab) -> bool:
+def check_frames(overlay, grabs: dict) -> bool:
     overlay._capture()
     first = grabs["n"]
     width, height = overlay._size
@@ -55,54 +57,55 @@ def check_frames(overlay, grabs: dict, real_grab) -> bool:
 
 
 def check_slide(overlay) -> bool:
-    """Between two steps the radius must walk, not jump."""
+    """A transition can reverse from its latest rendered radius."""
+    overlay._hwnd = 1
+    overlay._visible = True
     overlay._bits = object()  # _apply_level is stubbed, only its guard needs this
-    seen: list[tuple[float, float]] = []
-    real_apply = overlay._apply_level
-    overlay._apply_level = lambda hwnd, r, d: seen.append((float(r), float(d)))
-    try:
-        overlay._level_from = (6.0, 1.0)
-        overlay._level_to = (34.0, 1.0)
-        overlay._level_ms = 340
-        overlay._level_t0 = time.monotonic()
-        mid = None
-        for _ in range(60):
-            overlay._on_level_timer(None)
-            if mid is None and overlay._cur_radius > 12.0:
-                mid = overlay._cur_radius
-            if seen[-1][0] >= 33.999:
-                break
-            time.sleep(0.02)
-        radii = [r for r, _ in seen]
-        climbing = all(b >= a - 1e-6 for a, b in zip(radii, radii[1:]))
-        reached = bool(radii) and abs(radii[-1] - 34.0) < 0.01
-        stepped = len(radii) >= 4
-        tracked = mid is not None and 6.0 < mid < 34.0
-        print(f"slide 6 -> 34    : {len(radii)} frames, climbing={climbing}, "
-              f"reached={reached}, live value tracked={tracked}")
-        return climbing and reached and stepped and tracked
-    finally:
-        overlay._apply_level = real_apply
+    overlay._cur_radius = 6.0
+    with patch.object(blur_mod, "_user32"), patch.object(overlay, "_apply_level"):
+        overlay.set_level(34.0, animate_ms=450)
+        with patch.object(time, "monotonic", return_value=1.0):
+            overlay._start_level(1)
+        with patch.object(time, "monotonic", return_value=1.15):
+            overlay._on_level_timer(1)
+        first_radius = overlay._cur_radius
+
+        overlay.set_level(13.0, animate_ms=340)
+        with patch.object(time, "monotonic", return_value=1.25):
+            overlay._on_level_timer(1)  # draw another frame before the new request is handled
+            reversal_radius = overlay._cur_radius
+            overlay._start_level(1)
+            overlay._on_level_timer(1)
+        assert overlay._cur_radius == reversal_radius
+
+        with patch.object(time, "monotonic", return_value=1.42):
+            overlay._on_level_timer(1)
+        return_radius = overlay._cur_radius
+        with patch.object(time, "monotonic", return_value=1.60):
+            overlay._on_level_timer(1)
+    return (
+        6.0 < first_radius < reversal_radius < 34.0
+        and 13.0 < return_radius < reversal_radius
+        and overlay._cur_radius == 13.0
+    )
 
 
 def main() -> int:
     grabs = {"n": 0}
-    real_grab = blur_mod.ImageGrab.grab
+    pixels = np.random.default_rng(5).integers(0, 256, size=(360, 640, 3), dtype=np.uint8)
 
     def counting_grab(*a, **k):
         grabs["n"] += 1
-        return real_grab(*a, **k)
+        return Image.fromarray(pixels)
 
-    blur_mod.ImageGrab.grab = counting_grab
-    try:
+    with patch.object(blur_mod.ImageGrab, "grab", side_effect=counting_grab):
         overlay = blur_mod.BlurOverlay(radius=40, downscale=8, dim=0.86, hint="hint")
-        frames_ok = check_frames(overlay, grabs, real_grab)
+        frames_ok = check_frames(overlay, grabs)
         slide_ok = check_slide(overlay)
         ok = frames_ok and slide_ok
+        print(f"- smooth retargeting    : {slide_ok}")
         print("RESULT:", "ok" if ok else "FAIL")
         return 0 if ok else 1
-    finally:
-        blur_mod.ImageGrab.grab = real_grab
 
 
 if __name__ == "__main__":

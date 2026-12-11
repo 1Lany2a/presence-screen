@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -89,7 +90,7 @@ class BlackOverlay:
     def __init__(self) -> None:
         self.visible = False
 
-    def show(self, black: bool = False) -> bool:
+    def show(self, black: bool = False, *, fade_in_ms: int | None = None) -> bool:
         events.append(("show", "black" if black else "blur"))
         self.visible = True
         return True
@@ -190,8 +191,67 @@ def case_off_fades() -> bool:
     return hidden and curtain_first and back and woke and lifted
 
 
+def check_off_transitions() -> None:
+    def controller():
+        watcher = Watcher()
+        watcher.state = 1
+        cover = BlackOverlay()
+        ctrl = PresenceController(
+            base_cfg(behavior={"action": "off"}), Camera(), Nobody(),
+            watcher=watcher, overlay=cover, brightness=Dimmer(),
+        )
+        events.clear()
+        return ctrl, watcher, cover
+
+    with patch.object(screen_mod, "wake_display", side_effect=lambda: events.append(("wake",))):
+        c, _, cover = controller()
+        c._activate_cover()
+        c.set_action("distance")
+        c._tick()
+        assert not cover.visible and ("monitor_off",) not in events
+
+        c, watcher, cover = controller()
+        c._activate_cover()
+        c._send_off()
+        assert c.state is State.CONCEALING and cover.visible
+        watcher.state = 2
+        c._tick()
+        assert c.state is State.CONCEALING and ("wake",) not in events
+        watcher.state = 0
+        c._tick()
+        assert c.state is State.HIDDEN
+        watcher.state = 1
+        c._tick()
+        assert c.state is State.HIDDEN and ("wake",) not in events
+        tick[0] += 1
+        with patch.object(c.camera, "latest", return_value=(None, 0)):
+            c._tick()
+        assert c.state is State.PRESENT and ("wake",) in events
+        c._service_cover(c._panel_reveal_at + 0.01, 1)
+        assert not cover.visible
+
+        c, _, cover = controller()
+        c._activate_cover()
+        c._send_off()
+        c.present = True
+        c._apply_presence(time.monotonic(), 1)
+        assert c.state is State.PRESENT and ("wake",) in events and c._pending_off is None
+        c._service_cover(c._panel_reveal_at + 0.01, 1)
+        assert not cover.visible
+
+        c, _, cover = controller()
+        c.request_cover_test()
+        c._tick()
+        assert c.state is State.CONCEALING and cover.visible
+        c._service_cover(c._off_send_at + 0.01, 1)
+        c._service_cover(c._test_cover_until + 0.01, 1)
+        c._service_cover(c._panel_reveal_at + 0.01, 1)
+        assert c.state is State.PRESENT and not cover.visible
+
+
 def main() -> int:
     ok = case_blur_dims() and case_off_fades()
+    check_off_transitions()
     print("RESULT:", "ok" if ok else "FAIL")
     return 0 if ok else 1
 

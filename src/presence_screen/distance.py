@@ -25,7 +25,6 @@ class DistanceTracker:
         self.path = path
         self.baseline_m = float(baseline_m)
         self.baseline_px: float | None = None
-        self._smooth: float | None = None
         self._load()
 
     # -- calibration -------------------------------------------------------
@@ -40,14 +39,12 @@ class DistanceTracker:
         if meters is not None:
             self.baseline_m = max(0.2, min(3.0, float(meters)))
         self.baseline_px = float(face_px)
-        self._smooth = None
         self._save()
         log.info("距离标定完成: 脸宽 %.0f px = %.2f 米", self.baseline_px, self.baseline_m)
         return True
 
     def clear(self) -> None:
         self.baseline_px = None
-        self._smooth = None
         try:
             if self.path is not None:
                 self.path.unlink()
@@ -56,25 +53,9 @@ class DistanceTracker:
 
     # -- estimation --------------------------------------------------------
     def estimate(self, face_px: float | None) -> float | None:
-        if not self.calibrated or not face_px or float(face_px) <= 1:
+        if self.baseline_px is None or face_px is None or face_px <= 1:
             return None
-        raw = self.baseline_m * self.baseline_px / float(face_px)
-        # face boxes jitter a pixel or two per frame; smooth so the blur does
-        # not pump while the user sits still
-        self._smooth = raw if self._smooth is None else self._smooth * 0.7 + raw * 0.3
-        return self._smooth
-
-    def blur_radius(self, distance: float, base: float, maximum: float) -> float:
-        """Stronger blur the further away the face is, but gently.
-
-        Kept for callers that want a continuous ramp; distance mode itself uses
-        the discrete ``distance_steps`` ladder instead.
-        """
-        if not self.calibrated or distance <= 0:
-            return base
-        ratio = max(0.5, float(distance) / max(0.1, self.baseline_m))
-        radius = float(base) * (ratio ** 0.85)
-        return max(float(base) * 0.75, min(float(maximum), radius))
+        return self.baseline_m * self.baseline_px / face_px
 
     # -- persistence -------------------------------------------------------
     def _load(self) -> None:

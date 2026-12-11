@@ -124,10 +124,10 @@ def run_case(require_owner: bool, who: float, fail: bool = False):
     concealed = wait_for(lambda: c.state is State.HIDDEN, 6.0)
     det.who = who
     time.sleep(2.0)
-    state, detail = c.state, c.detail
+    state, detail, wake_count = c.state, c.detail, len(wakes)
     c.stop()
     c.join(2.0)
-    return concealed, state, detail, len(wakes)
+    return concealed, state, detail, wake_count
 
 
 def main() -> int:

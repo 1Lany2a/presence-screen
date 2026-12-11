@@ -11,10 +11,13 @@
 
 #define AppName "人走屏灭"
 #define AppNameEn "Presence Screen"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #define AppPublisher "1Lany2a"
 #define AppUrl "https://github.com/1Lany2a/presence-screen"
 #define AppExe "PresenceScreen.exe"
+#ifndef AppSourceDir
+  #define AppSourceDir "..\dist\PresenceScreen"
+#endif
 
 [Setup]
 ; A stable AppId keeps upgrades in one place; never change it after release.
@@ -56,7 +59,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "autostart"; Description: "开机时自动启动（后台运行，不弹窗口）"; GroupDescription: "启动选项："; Flags: unchecked
 
 [Files]
-Source: "..\dist\PresenceScreen\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--settings"; WorkingDir: "{app}"

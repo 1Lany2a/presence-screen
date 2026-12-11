@@ -70,12 +70,6 @@ def acquire_single_instance() -> bool:
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
-def warn_already_running() -> None:
-    ctypes.windll.user32.MessageBoxW(
-        None, "人走屏灭已经在运行了（看右下角托盘）。", "人走屏灭", 0x40
-    )
-
-
 def watch_open_settings(settings) -> None:  # noqa: ANN001
     """Launcher drops a flag file when the app is already running."""
     flag = RUNTIME_DIR / "open_settings.flag"
@@ -133,22 +127,22 @@ def build(cfg: dict, args: argparse.Namespace):
     recognizer = None
     owner = None
     if mode == "face" and not args.preview:
+        from presence_screen.recognizer import FaceRecognizer, OwnerStore
+
+        owner = OwnerStore(RUNTIME_DIR / "owner.json")
         rec_cfg = cfg.get("recognition", {}) or {}
         rel = str(rec_cfg.get("model", "") or "")
-        model = (DATA_DIR / rel).resolve() if rel else None
-        if model is None:
-            pass
-        elif not model.exists():
-            log.info("没有人脸识别模型，跳过「只认本人」(%s)", model.name)
-        else:
-            try:
-                from presence_screen.recognizer import FaceRecognizer, OwnerStore
-
-                recognizer = FaceRecognizer(model, float(rec_cfg.get("threshold", 0.363)))
-                owner = OwnerStore(RUNTIME_DIR / "owner.json")
-            except Exception:  # noqa: BLE001 - recognition is optional
-                log.warning("人脸识别初始化失败，退化为「任何脸都能唤醒」", exc_info=True)
-                recognizer = owner = None
+        if rel:
+            model = (DATA_DIR / rel).resolve()
+            if model.is_file():
+                try:
+                    recognizer = FaceRecognizer(model, float(rec_cfg.get("threshold", 0.363)))
+                except Exception:  # noqa: BLE001 - manual recovery remains available
+                    log.warning("人脸识别初始化失败", exc_info=True)
+            else:
+                log.info("缺少人脸识别模型 (%s)", model.name)
+        if recognizer is None and owner.enrolled and rec_cfg.get("require_owner", True):
+            log.warning("已录入本人，但人脸识别不可用，请用键鼠恢复屏幕")
     return camera, detector, watcher, recognizer, owner
 
 
@@ -198,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         log.info("干跑模式：只记录判断，不会真的关屏")
 
     screen.lower_process_priority()
-    if cfg["behavior"].get("prevent_system_sleep"):
+    if not dry_run and cfg["behavior"].get("prevent_system_sleep"):
         screen.keep_awake(True)
         log.info("已阻止系统休眠")
 
@@ -214,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     camera, detector, watcher, recognizer, owner = build(cfg, args)
 
     overlay = None
-    if not args.preview:
+    if not dry_run:
         blur_cfg = cfg["behavior"].get("blur", {})
         overlay = BlurOverlay(
             radius=int(blur_cfg.get("radius", 40)),
@@ -229,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             overlay = None
 
     hud = None
-    if not args.preview:
+    if not dry_run:
         from presence_screen.hud import WatchHud
 
         hud = WatchHud()
@@ -238,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             hud = None
 
     brightness = None
-    if not args.preview:
+    if not dry_run:
         from presence_screen.brightness import Brightness
 
         brightness = Brightness(RUNTIME_DIR / "gamma_backup.json")
@@ -246,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             brightness = None
 
     backlight = None
-    if not args.preview:
+    if not dry_run and cfg["behavior"].get("blur", {}).get("dim_screen"):
         from presence_screen.backlight import Backlight
 
         backlight = Backlight(level=float(cfg["behavior"].get("backlight_dim_level", 0.45)))
@@ -278,6 +272,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def shutdown() -> None:
         controller.stop()
+        if controller.is_alive():
+            controller.join()
         camera.close()
         if watcher is not None:
             watcher.stop()
@@ -336,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             persist=persist,
             preview=preview,
         )
-        quit_holder["fn"] = lambda: (shutdown(), tray.icon.stop())
+        quit_holder["fn"] = tray.icon.stop
         controller.on_state = tray.update
         if settings is not None:
             threading.Thread(

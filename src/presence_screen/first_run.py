@@ -33,9 +33,7 @@ def _needed(cfg: dict) -> tuple[list[models_mod.Model], list[models_mod.Model]]:
     if mode == "face":
         required.append(models_mod.FACE_DETECTOR)
         if rec_cfg.get("model"):
-            # recognition is optional: without it "only my face wakes the
-            # screen" silently degrades, so a failed download must not stop
-            # the app from starting
+            # Keep starting if recognition is unavailable: manual wake still works.
             optional.append(models_mod.FACE_RECOGNISER)
     return required, optional
 
@@ -204,7 +202,7 @@ def ensure_models(
         return False
     messagebox.showwarning(
         "人脸识别模型没下载成功",
-        "「只认我本人」暂时不可用，其余功能正常。\n"
+        "人脸识别暂时不可用。已启用「只认我本人」的用户可用键鼠恢复屏幕。\n"
         "联网后重启程序会自动重试，也可以手动放置文件：\n\n" + detail,
     )
     return True

@@ -10,7 +10,6 @@ first run (see ``src/presence_screen/models.py``).
 
 from pathlib import Path
 import sys
-import tempfile
 import zipfile
 
 HERE = Path(SPECPATH).resolve()  # packaging/
@@ -28,7 +27,7 @@ def tcl_tk_datas():
     ``pyi_rth__tkinter`` runtime hook looks for.
     """
     tcl_root = Path(sys.base_prefix) / "tcl"
-    cache = Path(tempfile.gettempdir()) / "presence-screen-tcltk"
+    cache = Path(workpath) / "tcltk"
     cache.mkdir(parents=True, exist_ok=True)
     out = []
     for pattern, member, dest in (

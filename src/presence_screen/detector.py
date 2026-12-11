@@ -8,7 +8,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +69,8 @@ class PersonDetector:
     ) -> None:
         if not model_path.exists():
             raise SystemExit(f"模型文件不存在: {model_path}")
+        import onnxruntime as ort
+
         options = ort.SessionOptions()
         # One thread + no spin-wait: a nano model at 1 Hz does not benefit from
         # parallel kernels, and the default thread pool spins *between* runs,

@@ -112,6 +112,7 @@ class SettingsWindow:
         root.withdraw()
         self._ready.set()
         root.after(100, self._pump)
+        root.after(700, self._poll_status)
         root.mainloop()
 
     def _build(self, root: tk.Tk) -> None:
@@ -421,13 +422,6 @@ class SettingsWindow:
             log.warning("距离标定失败", exc_info=True)
         self._refresh_status()
 
-    def _apply_dim(self) -> None:
-        enabled = bool(self._dim_var.get())
-        self.controller.set_dim_screen(enabled)
-        self.cfg.setdefault("behavior", {}).setdefault("blur", {})["dim_screen"] = enabled
-        self._save()
-        self._refresh_status()
-
     def _apply_hold(self) -> None:
         try:
             seconds = max(0.0, float(self._hold_var.get()))
@@ -508,6 +502,10 @@ class SettingsWindow:
         owner = getattr(controller, "owner", None)
         if owner is None:
             return "未启用（缺少人脸识别模型）"
+        if getattr(controller, "recognizer", None) is None:
+            if owner.enrolled and controller.require_owner:
+                return "已录入 · 识别不可用，请用键鼠恢复"
+            return "人脸识别不可用（缺少模型）"
         if owner.enrolled:
             return f"已录入 · {owner.created or '—'}"
         return str(getattr(controller, "enroll_result", "") or "还没录入（现在任何人的脸都能唤醒）")
@@ -549,8 +547,12 @@ class SettingsWindow:
             if dist_label is not None:
                 dist_label.set(self._distance_text())
             self._sync_widgets()
+
+    def _poll_status(self) -> None:
         if self._root is not None:
-            self._root.after(700, self._refresh_status)
+            if self._root.state() != "withdrawn":
+                self._refresh_status()
+            self._root.after(700, self._poll_status)
 
     def _sync_widgets(self) -> None:
         """Pull controller values into the widgets (unless the user is editing)."""
@@ -680,6 +682,7 @@ class SettingsWindow:
                     self._root.focus_force()
                     self._root.attributes("-topmost", True)
                     self._root.after(1200, self._untop)
+                    self._refresh_status()
                 elif cmd == "close":
                     self._hide()
                 elif cmd == "points":

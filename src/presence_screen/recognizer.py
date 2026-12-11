@@ -48,7 +48,7 @@ class OwnerStore:
             log.info("已加载本人人脸特征（%d 维）", feature.size)
         except FileNotFoundError:
             self.feature = None
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError):
             log.warning("本人人脸特征文件损坏，忽略: %s", self.path)
             self.feature = None
 

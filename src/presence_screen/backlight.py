@@ -79,7 +79,9 @@ class Backlight:
         self.available = False
         self._orig: int | None = None
         self._lock = threading.Lock()
-        self._last: int | None = None
+        self._want_dim = False
+        self._request_id = 0
+        self._thread: threading.Thread | None = None
 
     def start(self) -> bool:
         original = read_brightness()
@@ -88,51 +90,72 @@ class Backlight:
                 "读不到可信的背光亮度（%s），省电调暗不可用", original
             )
             return False
-        self._orig = original
         self.available = True
         log.info("背光控制可用（当前 %d%%）", original)
         return True
 
     def dim(self) -> None:
-        if not self.available:
-            return
-        threading.Thread(target=self._dim_worker, name="backlight-dim", daemon=True).start()
-
-    def _dim_worker(self) -> None:
-        # Read again right before dimming: the user may have changed the
-        # brightness with the Fn keys since the program started, and restoring
-        # a stale startup value later would overwrite their choice.
-        current = read_brightness()
-        if current is None or current < MIN_SANE_BRIGHTNESS:
-            return
-        with self._lock:
-            self._orig = current
-        self._apply(max(1, int(round(current * self.level))))
+        self._request(dim=True)
 
     def restore(self) -> None:
-        if not self.available or self._orig is None:
-            return
-        with self._lock:
-            if self._last is None or self._last == self._orig:
-                return  # never dimmed, nothing to undo
-        self._apply(self._orig)
+        self._request(dim=False)
 
     def stop(self) -> None:
         self.restore()
-
-    def _apply(self, value: int) -> None:
         with self._lock:
-            if self._last == value:
-                return
-            self._last = value
-        threading.Thread(
-            target=self._worker, args=(value,), name="backlight", daemon=True
-        ).start()
+            self.available = False
+            worker = self._thread
+        if worker is not None:
+            worker.join()
 
-    def _worker(self, value: int) -> None:
+    def _request(self, dim: bool) -> None:
+        with self._lock:
+            if not self.available:
+                return
+            if dim == self._want_dim and (self._thread is not None or dim or self._orig is None):
+                return
+            self._want_dim = dim
+            self._request_id += 1
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._worker, name="backlight", daemon=True)
+                self._thread.start()
+
+    def _worker(self) -> None:
+        """Serialize writes and process any newer request after an in-flight WMI call."""
+        while True:
+            with self._lock:
+                request_id = self._request_id
+                dim = self._want_dim
+                original = self._orig
+            if dim:
+                self._dim(request_id, original)
+            elif original is not None and self._write(original):
+                with self._lock:
+                    self._orig = None
+
+            with self._lock:
+                if request_id == self._request_id:
+                    self._thread = None
+                    return
+
+    def _dim(self, request_id: int, original: int | None) -> None:
+        # Use the current brightness in case the user changed it with the Fn keys.
+        current = read_brightness() if original is None else original
+        if current is None or current < MIN_SANE_BRIGHTNESS:
+            return
+        target = max(1, int(round(current * self.level)))
+        if target == current:
+            return
+        with self._lock:
+            if request_id != self._request_id:
+                return
+            self._orig = current
+        self._write(target)
+
+    @staticmethod
+    def _write(value: int) -> bool:
         if set_brightness(value):
             log.info("背光 -> %d%%", value)
-        else:
-            log.debug("设置背光 %d%% 失败", value)
-            with self._lock:
-                self._last = None
+            return True
+        log.warning("设置背光 %d%% 失败", value)
+        return False

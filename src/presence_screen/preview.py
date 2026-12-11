@@ -198,21 +198,20 @@ class PreviewWindow:
             cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
         except cv2.error:  # older builds without WND_PROP_TOPMOST
             topmost_until = 0.0
+        last_frame_ts = None
         try:
             while not self._stop.is_set():
-                frame, _ = self.camera.latest(max_age=2.0)
-                if frame is None:
-                    time.sleep(0.05)
-                    continue
-                image = self._draw(frame.copy())
-                cv2.imshow(WINDOW_NAME, image)
+                frame, frame_ts = self.camera.latest(max_age=2.0)
+                if frame is not None and frame_ts != last_frame_ts:
+                    cv2.imshow(WINDOW_NAME, self._draw(frame.copy()))
+                    last_frame_ts = frame_ts
                 if topmost_until and time.monotonic() > topmost_until:
                     topmost_until = 0.0
                     try:
                         cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 0)
                     except cv2.error:
                         pass
-                key = cv2.waitKey(33) & 0xFF
+                key = cv2.waitKey(50 if frame is None else 33) & 0xFF
                 if key in (ord("q"), 27):
                     break
                 if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:

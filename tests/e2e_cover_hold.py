@@ -110,7 +110,7 @@ def test_blur_camera_loss() -> bool:
     ok2 = ok2 and overlay.visible and c.state is State.HIDDEN
 
     tick[0] += 1  # the user presses a key
-    ok3 = wait_for(lambda: not overlay.visible and c.state is State.PRESENT, 4.0)
+    ok3 = wait_for(lambda: not overlay.visible and c.state is State.DISARMED, 4.0)
     print(f"[blur] after key press: state={c.state.name} visible={overlay.visible} ok={ok3}")
 
     cam.frame = Camera.frame
@@ -149,7 +149,7 @@ def test_off_camera_loss() -> bool:
     ok2 = ok2 and c.state is State.HIDDEN
 
     tick[0] += 1
-    ok3 = wait_for(lambda: c.state is State.PRESENT and wakes, 4.0)
+    ok3 = wait_for(lambda: c.state is State.DISARMED and wakes, 4.0)
     print(f"[off] after key press: state={c.state.name} wake_calls={len(wakes)} ok={ok3}")
 
     cam.frame = Camera.frame  # the camera comes back with the panel

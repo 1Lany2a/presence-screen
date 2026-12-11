@@ -21,6 +21,7 @@ import threading
 import time
 from ctypes import wintypes
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageGrab
 
@@ -220,7 +221,6 @@ class BlurOverlay:
         downscale: int = 8,
         dim: float = 0.86,
         hint: str = "已离开 · 动一下鼠标或按键恢复",
-        auto_hide_seconds: float = 0.0,
         fade_in_ms: int = 300,
         fade_out_ms: int = 180,
     ) -> None:
@@ -228,7 +228,6 @@ class BlurOverlay:
         self.downscale = max(2, int(downscale))
         self.dim = float(dim)
         self.hint = hint
-        self.auto_hide_seconds = float(auto_hide_seconds)
         self.fade_in_ms = max(0, int(fade_in_ms))
         self.fade_out_ms = max(0, int(fade_out_ms))
         # what is on screen right now (radius / brightness of the snapshot)
@@ -243,10 +242,10 @@ class BlurOverlay:
         self._level_to = (0.0, 1.0)
         self._level_ms = 0
         self._level_t0 = 0.0
+        self._pending_level: tuple[float, float | None, int, str] | None = None
 
         self._hwnd: int | None = None
         self._visible = False
-        self._dismiss_requested = False
         self._payload: bytes | None = None
         self._lock = threading.Lock()
         self._ready = threading.Event()
@@ -264,6 +263,8 @@ class BlurOverlay:
         self._dismiss_armed_at = 0.0
         self._fading: str | None = None
         self._fade_start = 0.0
+        self._fade_duration_ms = 0
+        self._requested_fade_in_ms = self.fade_in_ms
 
     # -- public ------------------------------------------------------------
     def start(self) -> bool:
@@ -287,22 +288,13 @@ class BlurOverlay:
         """
         with self._lock:
             hwnd = self._hwnd
-        if hwnd is None or not self._visible:
-            return
-        self._hint = hint
-        self._level_from = (self._cur_radius, self._cur_dim)
-        self._level_to = (max(0.0, float(radius)), self._cur_dim if dim is None else float(dim))
-        self._level_ms = max(0, int(animate_ms))
+            if hwnd is None or not self._visible:
+                return
+            self._pending_level = (radius, dim, animate_ms, hint)
         _user32.PostMessageW(hwnd, self.WM_LEVEL, 0, 0)
 
     def is_visible(self) -> bool:
         return self._visible
-
-    def wants_dismiss(self) -> bool:
-        if self._dismiss_requested:
-            self._dismiss_requested = False
-            return True
-        return False
 
     def show(
         self,
@@ -310,6 +302,8 @@ class BlurOverlay:
         radius: float | None = None,
         dim: float | None = None,
         hint: str | None = None,
+        *,
+        fade_in_ms: int | None = None,
     ) -> bool:
         """Capture + blur the desktop, then display the overlay.
 
@@ -317,8 +311,9 @@ class BlurOverlay:
         in before switching the panel off, so the screen never cuts abruptly.
         """
         with self._lock:
-            if self._hwnd is None:
-                return False
+            hwnd = self._hwnd
+        if hwnd is None:
+            return False
         radius = self.radius if radius is None else max(0.0, float(radius))
         dim = self.dim if dim is None else max(0.0, min(1.0, float(dim)))
         hint = self.hint if hint is None else hint
@@ -334,12 +329,20 @@ class BlurOverlay:
         self._cur_radius, self._cur_dim, self._hint = radius, dim, hint
         with self._lock:
             self._payload = payload
-            self._dismiss_requested = False
-        _user32.PostMessageW(self._hwnd, self.WM_SHOW, 0, 0)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not self._visible:
-            time.sleep(0.01)
-        return self._visible
+            self._pending_level = None
+            self._requested_fade_in_ms = (
+                self.fade_in_ms if fade_in_ms is None else max(0, int(fade_in_ms))
+            )
+        if _user32.PostMessageW(hwnd, self.WM_SHOW, 0, 0):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not self._visible:
+                time.sleep(0.01)
+            if self._visible:
+                return True
+        with self._lock:
+            if self._payload is payload:
+                self._payload = None
+        return False
 
     def hide(self) -> None:
         with self._lock:
@@ -390,10 +393,12 @@ class BlurOverlay:
             small = self._scale(small, dim)
         if radius >= 0.5:
             small = small.filter(ImageFilter.GaussianBlur(radius / self.downscale))
-        image = small.resize(self._size, Image.BILINEAR)
+        pixels = cv2.resize(np.asarray(small), self._size, interpolation=cv2.INTER_LINEAR)
         if hint:
+            image = Image.fromarray(pixels)
             self._draw_hint(image, hint)
-        return image.tobytes()
+            return image.tobytes()
+        return pixels.tobytes()
 
     @staticmethod
     def _scale(image: Image.Image, factor: float) -> Image.Image:
@@ -526,7 +531,6 @@ class BlurOverlay:
         dy = cur.y - self._cursor[1]
         if dx * dx + dy * dy < 100:  # < 10 px: not a deliberate move
             return
-        self._dismiss_requested = True
         self._visible = False
         self._start_fade_out(self._hwnd)
 
@@ -557,19 +561,18 @@ class BlurOverlay:
             return
         self._fading = "out"
         self._fade_start = time.monotonic()
+        self._fade_duration_ms = self.fade_out_ms
         _user32.SetTimer(hwnd, TIMER_ANIM, 16, None)
 
     def _on_timer(self, hwnd) -> None:  # noqa: ANN001
-        now = time.monotonic()
+        t = (time.monotonic() - self._fade_start) * 1000.0 / max(1, self._fade_duration_ms)
         if self._fading == "in":
-            t = (now - self._fade_start) * 1000.0 / max(1, self.fade_in_ms)
             self._update_layered(hwnd, int(255 * min(1.0, t)))
             if t >= 1.0:
                 _user32.KillTimer(hwnd, TIMER_ANIM)
                 self._fading = None
                 self._finish_show()
         elif self._fading == "out":
-            t = (now - self._fade_start) * 1000.0 / max(1, self.fade_out_ms)
             self._update_layered(hwnd, int(255 * max(0.0, 1.0 - t)))
             if t >= 1.0:
                 _user32.KillTimer(hwnd, TIMER_ANIM)
@@ -592,9 +595,17 @@ class BlurOverlay:
             _user32.SetTimer(self._hwnd, TIMER_CURSOR, 250, None)
 
     def _start_level(self, hwnd) -> None:  # noqa: ANN001
-        if self._bits is None:
+        with self._lock:
+            pending = self._pending_level
+            self._pending_level = None
+        if pending is None or self._bits is None or not self._visible:
             return
+        radius, dim, animate_ms, self._hint = pending
+        self._level_from = (self._cur_radius, self._cur_dim)
+        self._level_to = (max(0.0, float(radius)), self._cur_dim if dim is None else float(dim))
+        self._level_ms = max(0, int(animate_ms))
         if self._level_ms <= 0:
+            _user32.KillTimer(hwnd, TIMER_LEVEL)
             self._apply_level(hwnd, *self._level_to)
             self._cur_radius, self._cur_dim = self._level_to
             return
@@ -611,8 +622,7 @@ class BlurOverlay:
         radius = r0 + (r1 - r0) * eased
         dim = d0 + (d1 - d0) * eased
         self._apply_level(hwnd, radius, dim)
-        # keep the live values, so a step change in the middle of a slide starts
-        # from what is actually on screen instead of jumping back
+        # A later target starts from the values last drawn on this window thread.
         self._cur_radius, self._cur_dim = radius, dim
         if t >= 1.0:
             _user32.KillTimer(hwnd, TIMER_LEVEL)
@@ -634,6 +644,8 @@ class BlurOverlay:
     def _present(self, hwnd) -> None:  # noqa: ANN001
         with self._lock:
             payload = self._payload
+            self._payload = None
+            fade_in_ms = self._requested_fade_in_ms
         if not payload:
             return
         width, height = self._size
@@ -667,11 +679,14 @@ class BlurOverlay:
         )
         _user32.SetForegroundWindow(hwnd)
 
-        if self.fade_in_ms <= 0:
+        if fade_in_ms <= 0:
+            _user32.KillTimer(hwnd, TIMER_ANIM)
+            self._fading = None
             self._update_layered(hwnd, 255)
             self._finish_show()
         else:
             self._fading = "in"
             self._fade_start = time.monotonic()
+            self._fade_duration_ms = fade_in_ms
             _user32.SetTimer(hwnd, TIMER_ANIM, 16, None)
-        log.info("已显示模糊遮罩 (%dx%d, 淡入 %dms)", width, height, self.fade_in_ms)
+        log.info("已显示模糊遮罩 (%dx%d, 淡入 %dms)", width, height, fade_in_ms)

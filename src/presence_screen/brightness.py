@@ -126,12 +126,13 @@ class Brightness:
     def set(self, factor: float) -> None:
         """Apply a brightness factor immediately (1.0 = untouched)."""
         with self._lock:
-            self._factor = max(MIN_FACTOR, min(1.0, float(factor)))
-            orig = self._orig
-            current = self._factor
-        if orig is None:
-            return
-        write_ramp([min(65535, int(v * current)) for v in orig])
+            self._anim += 1
+            self._apply_factor(factor)
+
+    def _apply_factor(self, factor: float) -> None:
+        self._factor = max(MIN_FACTOR, min(1.0, float(factor)))
+        if self._orig is not None:
+            write_ramp([min(65535, int(v * self._factor)) for v in self._orig])
 
     def fade_to(self, target: float, milliseconds: int) -> None:
         """Animate towards ``target``; a newer fade cancels the running one."""
@@ -154,11 +155,11 @@ class Brightness:
     def _animate(self, token: int, start: float, target: float, ms: int) -> None:
         began = time.monotonic()
         while True:
+            t = min(1.0, (time.monotonic() - began) * 1000.0 / ms)
             with self._lock:
                 if token != self._anim:
                     return  # superseded by a newer fade
-            t = min(1.0, (time.monotonic() - began) * 1000.0 / ms)
-            self.set(start + (target - start) * t)
+                self._apply_factor(start + (target - start) * t)
             if t >= 1.0:
                 return
             time.sleep(0.018)

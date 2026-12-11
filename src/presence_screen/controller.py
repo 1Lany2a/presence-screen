@@ -10,19 +10,25 @@ import enum
 import logging
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import cv2
 import numpy as np
 
 from . import screen
+from .brightness import MIN_FACTOR
 from .camera import CameraCapture
 from .detector import Box
+
+if TYPE_CHECKING:
+    from .face import FaceInfo
 
 log = logging.getLogger(__name__)
 
 # Distance steps change blur and brightness together; both slide over this long.
 LEVEL_FADE_MS = 340
+DISTANCE_LOSS_FADE_MS = 450
+DISTANCE_RETRY_SECONDS = 1.0
 # Distance mode dims through the gamma ramp only, so the overlay itself stays
 # untouched -- one dimming mechanism cannot fight another one.
 COVER_IMAGE_DIM = 1.0
@@ -32,6 +38,7 @@ class State(enum.Enum):
     STARTING = "启动中"
     PRESENT = "有人在"
     ABSENT = "无人计时"
+    CONCEALING = "正在关屏"
     HIDDEN = "已隐藏"
     DISARMED = "摄像头异常"
 
@@ -64,6 +71,7 @@ class PresenceController(threading.Thread):
         self.on_state = on_state
 
         self.action = str(beh.get("action", "off")).lower()
+        self._active_action = self.action
         self.absence_seconds = float(beh["absence_seconds"])
         self.grace_seconds = float(beh["startup_grace_seconds"])
         self.cam_error_grace = float(beh["camera_error_grace_seconds"])
@@ -95,7 +103,6 @@ class PresenceController(threading.Thread):
         # the fade would read as a second, later darkening. Leave it until the
         # user has actually walked away.
         self.backlight_delay = max(0.0, float(blur_cfg.get("backlight_delay_seconds", 6.0)))
-        self.blur_radius_base = float(blur_cfg.get("radius", 40))
         self.distance = distance
         self.distance_steps = list(
             blur_cfg.get("distance_steps")
@@ -121,7 +128,6 @@ class PresenceController(threading.Thread):
         self.detail = ""
         self.present = False
         self.boxes: list[Box] = []
-        self.last_detection: float = 0.0
         # people watching the screen
         self.frontal_count = 0
         self.owner_seen = False
@@ -137,7 +143,11 @@ class PresenceController(threading.Thread):
         self._paused_forever = False
 
         self._absent_since: float | None = None
+        self._off_send_at: float | None = None
         self._pending_off: float | None = None
+        self._panel_reveal_at: float | None = None
+        self._test_cover_requested = threading.Event()
+        self._test_cover_until: float | None = None
         self._last_off_mono = 0.0
         self._cover_since = 0.0
         self._grace_until = time.monotonic() + self.grace_seconds
@@ -147,10 +157,10 @@ class PresenceController(threading.Thread):
         self._hold_until = 0.0  # no concealing before this instant
         self._synth_until = 0.0  # ignore the input we injected ourselves
         self._cover_input_tick = -1  # input counter at the moment we concealed
-        self._cover_token = 0  # invalidates a pending "fade then switch off"
-        self._fading_off_until = 0.0  # while > now, the off fade is in flight
-        self._backlight_timer: threading.Timer | None = None
+        self._backlight_dim_at: float | None = None
         self._distance_covering = False
+        self._distance_recovery_pending = False
+        self._distance_retry_at = 0.0
         self.distance_now: float | None = None
         self.distance_note = ""
         self._camera_ok = True
@@ -159,13 +169,13 @@ class PresenceController(threading.Thread):
         self._single_since = 0.0
         self._hud_shown = False
         self._last_detect_mono = 0.0
+        self._last_frame_ts: float | None = None
         self._last_wall = time.time()
         self._last_mono = time.monotonic()
 
     # -- controls ----------------------------------------------------------
     def stop(self) -> None:
         self._stop.set()
-        self._cancel_backlight_dim()
 
     def pause(self, seconds: float | None) -> None:
         with self._lock:
@@ -174,7 +184,7 @@ class PresenceController(threading.Thread):
             else:
                 self._paused_until = time.monotonic() + seconds
                 self._paused_forever = False
-        self._set_state(self.state, "已暂停")
+        self._notify_state()
 
     def resume(self) -> None:
         with self._lock:
@@ -183,51 +193,32 @@ class PresenceController(threading.Thread):
         self._absent_since = None
         self._grace_until = time.monotonic() + self.grace_seconds
         self._hold_until = max(self._hold_until, time.monotonic() + self.wake_hold)
-        self._set_state(State.PRESENT, "已恢复")
+        self._notify_state()
 
     def set_action(self, action: str) -> None:
-        """Switch between ``off``, ``blur`` and ``distance`` at runtime."""
+        """Request a mode change to be applied by the controller thread."""
         action = action.lower()
-        if action not in ("off", "blur", "distance"):
+        if action in ("off", "blur", "distance"):
+            self.action = action
+
+    def request_cover_test(self) -> None:
+        if not self.dry_run:
+            self._test_cover_requested.set()
+
+    def _apply_action_change(self) -> None:
+        action = self.action
+        if action == self._active_action:
             return
-        old = self.action
-        self.action = action
-        log.info("遮盖方式切换: %s -> %s", old, action)
-        if old == "distance" and action != "distance":
-            # Distance mode owns the dimming; leaving it must not leave the
-            # screen dimmed for the next mode (that looked like "always black").
-            if self.brightness is not None:
-                self.brightness.fade_to(1.0, 300)
-            if self.backlight is not None:
-                self.backlight.restore()
-            self._distance_covering = False
-            self._distance_level = -1
-            if self.overlay is not None and self.overlay.is_visible():
-                self.overlay.hide()
-        if action == "distance":
-            # distance mode owns the overlay itself; make sure nothing from the
-            # previous mode is left on screen
-            if self.overlay is not None and self.overlay.is_visible():
-                self.overlay.hide()
-            self._distance_covering = False
-            self._distance_level = -1
-            if self.state is State.HIDDEN:
-                # the panel may still be off from "关屏" mode: distance mode has
-                # no way back on its own, so wake it now
-                display = self.watcher.state if self.watcher else None
-                if display not in (1, 2):
-                    self._wake_panel()
-                self._finish_recovery(time.monotonic(), "切换为按距离模糊")
-        elif self.state is State.HIDDEN:
-            # leave whatever is currently shown; next round uses the new action
-            if action == "off" and self.overlay is not None and self.overlay.is_visible():
-                self._hide_cover()
-                self._finish_recovery(time.monotonic(), "切换为关屏，重新计时")
-        if self.on_state:
-            try:
-                self.on_state(self.state, self.detail)
-            except Exception:  # pragma: no cover
-                log.exception("on_state 回调异常")
+        log.info("遮盖方式切换: %s -> %s", self._active_action, action)
+        self._reset_cover()
+        self._active_action = action
+        self._distance_level = -1
+        self._distance_recovery_pending = False
+        self._distance_retry_at = 0.0
+        self.distance_now = None
+        self._absent_since = None
+        self._last_off_mono = 0.0
+        self._set_state(State.PRESENT if self._camera_ok else State.DISARMED, "已切换遮盖方式")
 
     def set_absence_seconds(self, seconds: float) -> None:
         """Change the "nobody here for N seconds" threshold at runtime."""
@@ -267,22 +258,6 @@ class PresenceController(threading.Thread):
             return
         log.info("操作保护时间: %.0f 秒 -> %.0f 秒", self.input_guard, seconds)
         self.input_guard = seconds
-        if self.on_state:
-            try:
-                self.on_state(self.state, self.detail)
-            except Exception:  # pragma: no cover
-                log.exception("on_state 回调异常")
-
-    def set_dim_screen(self, enabled: bool) -> None:
-        """Dim the panel while blurred (needs the gamma dimmer)."""
-        self.dim_screen = bool(enabled)
-        log.info("模糊时调暗屏幕: %s", "开" if self.dim_screen else "关")
-        if (
-            not self.dim_screen
-            and self.brightness is not None
-            and self.state is not State.HIDDEN
-        ):
-            self.brightness.fade_to(1.0, 300)
         if self.on_state:
             try:
                 self.on_state(self.state, self.detail)
@@ -347,6 +322,10 @@ class PresenceController(threading.Thread):
         if self.action == "distance":
             if self.distance is not None and not self.distance.calibrated:
                 return "按距离模糊（还没标定）"
+            if self._distance_recovery_pending:
+                if not self._distance_covering:
+                    return "距离保护 · 正在等待重度模糊"
+                return "距离保护 · 重度模糊 · 可用键鼠恢复"
             if self.distance_now:
                 level = self._distance_level
                 if level <= 0:
@@ -366,6 +345,8 @@ class PresenceController(threading.Thread):
             if self.detail.endswith("不自动恢复"):
                 return f"{base}（{self.detail}，按键可唤醒）"
             return base
+        if self.state is State.CONCEALING:
+            return self.detail
         if self.state is State.DISARMED:
             return self.detail or "摄像头不可用"
         if self.state is State.PRESENT and self.frontal_count > 1:
@@ -383,6 +364,8 @@ class PresenceController(threading.Thread):
         if self.paused:
             return "paused"
         if self.action == "distance":
+            if self._distance_recovery_pending:
+                return "distance protection"
             if self.distance_now:
                 return f"distance {self.distance_now:.2f}m"
             return "distance mode"
@@ -408,36 +391,44 @@ class PresenceController(threading.Thread):
             self.interval,
             "（干跑模式）" if self.dry_run else "",
         )
-        while not self._stop.is_set():
-            try:
-                self._tick()
-            except Exception:  # keep the loop alive no matter what
-                log.exception("检测循环异常")
-            # Sleep less than the detection interval, otherwise 10 Hz silently
-            # becomes 5 Hz and the smallest interval is unreachable.
-            self._stop.wait(max(0.02, min(0.2, self.interval / 2.0)))
+        try:
+            while not self._stop.is_set():
+                try:
+                    self._tick()
+                except Exception:  # keep the loop alive no matter what
+                    log.exception("检测循环异常")
+                self._stop.wait(max(0.02, min(0.2, self.interval / 2.0)))
+        finally:
+            self._reset_cover()
 
     # -- one iteration -----------------------------------------------------
     def _tick(self) -> None:
         now_m = time.monotonic()
         now_w = time.time()
+        self._apply_action_change()
 
         if (now_w - self._last_wall) - (now_m - self._last_mono) > 10:
             log.info("检测到系统从休眠恢复，重置状态")
+            self._reset_cover()
             self._grace_until = now_m + self.grace_seconds
             self._absent_since = None
-            self._pending_off = None
             self._last_off_mono = 0.0
             self._cam_err_since = None
             self._cam_warned = False
-            if self.overlay is not None and self.overlay.is_visible():
-                self.overlay.hide()
             self._set_state(State.STARTING, "系统已恢复")
         self._last_wall = now_w
         self._last_mono = now_m
         display = self.watcher.state if self.watcher else None
 
-        frame, _ = self.camera.latest(max_age=3.0)
+        self._service_cover(now_m, display)
+        if self._active_action == "distance" and self._distance_covering:
+            self._restore_distance_on_input(now_m)
+        if (self._hud_shown or self._multi_since) and (
+            not self.multi_notice or self.paused or self.state in (State.CONCEALING, State.HIDDEN)
+        ):
+            self._watch_people(now_m)
+
+        frame, frame_ts = self.camera.latest(max_age=3.0)
         if frame is None:
             if self._cam_err_since is None:
                 self._cam_err_since = now_m
@@ -447,11 +438,7 @@ class PresenceController(threading.Thread):
                 self._cam_warned = True
             if waited >= self.cam_error_grace:
                 reason = self.camera.open_error or "读取超时"
-                self._degrade(now_m, display, f"摄像头不可用（{reason}）")
-            elif self.state is State.HIDDEN:
-                # Short gap: the screen is still concealed, so a key press
-                # must be able to bring it back without waiting for the grace.
-                self._wake_watch(now_m, display)
+                self._degrade(f"摄像头不可用（{reason}）")
             return
 
         if self._cam_err_since is not None:
@@ -463,34 +450,36 @@ class PresenceController(threading.Thread):
             if self.state is State.DISARMED:
                 self._set_state(State.STARTING, "摄像头已恢复")
             elif self.state is State.HIDDEN:
-                self._set_state(State.HIDDEN, "屏幕已关" if self.action == "off" else "屏幕已模糊")
+                self._set_state(
+                    State.HIDDEN, "屏幕已关" if self._active_action == "off" else "屏幕已模糊"
+                )
 
-        if now_m - self._last_detect_mono >= self.interval:
-            if self._too_dark(frame, now_m, display):
+        if frame_ts != self._last_frame_ts and now_m - self._last_detect_mono >= self.interval:
+            self._last_frame_ts = frame_ts
+            self._last_detect_mono = now_m
+            if self._too_dark(frame, now_m):
                 return
             result = self.detector.detect(frame)
             self.present = result.present
             self.boxes = result.boxes
             self.frontal_count = len(result.boxes)
-            self._last_detect_mono = now_m
-            self.last_detection = time.time()
             if self._enroll_until > 0:
                 self._collect_enroll(frame, now_m)
-            self._identify(frame, now_m)
-            self._apply_distance_blur(now_m)
-            if self.action != "distance":
-                if now_m >= self._grace_until:
-                    self._apply_presence(now_m, frame)
+            if self._active_action == "distance":
+                if self._test_cover_until is None:
+                    self._apply_distance_blur(frame, now_m)
+                if now_m >= self._grace_until and self.state is State.STARTING:
+                    self._set_state(State.PRESENT, "按距离模糊")
+            else:
+                self._identify(frame, now_m)
+                if now_m >= self._grace_until or self.state in (State.HIDDEN, State.CONCEALING):
+                    self._apply_presence(now_m, display)
                 elif self.state is State.STARTING:
                     self._set_state(State.PRESENT, "启动宽限")
-            elif now_m >= self._grace_until and self.state is State.STARTING:
-                self._set_state(State.PRESENT, "按距离模糊")
             self._watch_people(now_m)
 
-    def _too_dark(self, frame, now_m: float, display: int | None) -> bool:  # noqa: ANN001
+    def _too_dark(self, frame: np.ndarray, now_m: float) -> bool:
         """True when the picture carries no usable signal.
-
-        A 64x48 thumbnail costs ~0.2 ms, so this can run on every tick.
 
         Two different failures are handled here:
 
@@ -525,7 +514,7 @@ class PresenceController(threading.Thread):
                     self._set_state(State.STARTING, "画面已恢复")
                 elif self.state is State.HIDDEN:
                     self._set_state(
-                        State.HIDDEN, "屏幕已关" if self.action == "off" else "屏幕已模糊"
+                        State.HIDDEN, "屏幕已关" if self._active_action == "off" else "屏幕已模糊"
                     )
             return False
 
@@ -534,101 +523,40 @@ class PresenceController(threading.Thread):
             if self._dark_since is None:
                 self._dark_since = now_m
                 log.warning("摄像头画面恒定（无信号 / 已关闭），暂停判定")
-            self._degrade(now_m, display, "摄像头没有画面（可能已关闭）")
+            self._degrade("摄像头没有画面（可能已关闭）")
             return True
 
         if self._dark_since is None:
             self._dark_since = now_m
             log.info("画面偏暗（平均亮度 %.0f），先观察 %.0f 秒", level, self.dark_grace)
         if now_m - self._dark_since >= self.dark_grace:
-            self._degrade(now_m, display, "画面太暗 / 摄像头被遮挡")
+            self._degrade("画面太暗 / 摄像头被遮挡")
         return True
 
     # -- degraded / recovery -----------------------------------------------
-    def _degrade(self, now_m: float, display: int | None, reason: str) -> None:
-        """The picture is unusable: never uncover, never conceal further.
-
-        While the screen is already concealed the picture may be missing for
-        the very reason we concealed it (a laptop powers the camera down once
-        the panel goes off), so hold the cover and let real input release it.
-        """
+    def _degrade(self, reason: str) -> None:
+        """Keep any existing cover when the camera cannot provide usable images."""
         self._camera_ok = False
-        if self.state is State.HIDDEN:
-            if self._wake_watch(now_m, display):
-                self._watch_people(now_m)
-                return
+        self._absent_since = None
+        if self.state in (State.CONCEALING, State.HIDDEN):
             detail = f"{reason}，保持遮盖，按任意键或动鼠标恢复"
             if detail != self.detail:
-                log.warning("%s（屏幕保持%s）", reason, "关闭" if self.action == "off" else "模糊")
-                self._set_state(State.HIDDEN, detail)
-            self._watch_people(now_m)
-            return
-        if self.state is not State.DISARMED:
+                log.warning("%s（保持遮盖）", reason)
+                self._set_state(self.state, detail)
+        elif self.state is not State.DISARMED:
             log.warning("%s，暂停判定（不会遮盖）", reason)
             self._set_state(State.DISARMED, f"{reason}，暂不遮盖")
-        self._watch_people(now_m)
+        self._watch_people(time.monotonic())
 
-    def _wake_watch(self, now_m: float, display: int | None) -> bool:
-        """While concealed, a real key/mouse press brings the screen back."""
-        if self.paused:
-            return False
-        if self.action == "blur":
-            if self.overlay is None or not self.overlay.is_visible():
-                self._finish_recovery(now_m, "遮罩已解除，重新计时")
-                return True
-            if now_m < self._synth_until:
-                return False
-            if screen.last_input_tick() == self._cover_input_tick:
-                return False
-            self._hide_cover()
-            self._finish_recovery(now_m, "键鼠操作，解除模糊")
-            return True
-
-        # action == off: a real key press must bring the panel back even when
-        # the display-status notification lies (it reports "on" while the panel
-        # is still dark), so verify by actually waking it.
-        tick_changed = screen.last_input_tick() != self._cover_input_tick
-        if display in (1, 2) or tick_changed:
-            if now_m < self._synth_until:
-                return False
-            panel_dark = display not in (1, 2)
-            self._synth_until = now_m + 2.0
-            log.info("键鼠操作，点亮屏幕（显示器状态=%s）", display)
-            self._wake_panel(dim_first=panel_dark)
-            self._finish_recovery(now_m, "键鼠操作，点亮屏幕", screen_fade=False)
-            return True
-        return False
-
-    def _finish_recovery(
-        self, now_m: float, detail: str, screen_fade: bool = True
-    ) -> None:
-        self._cancel_backlight_dim()
-        if screen_fade:
-            if self.brightness is not None:
-                self.brightness.fade_to(1.0, 400)
-            if self.backlight is not None:
-                self.backlight.restore()
-            if self.overlay is not None and self.overlay.is_visible():
-                self.overlay.hide()
-        self._fading_off_until = 0.0
-        self._pending_off = None
-        self._absent_since = None
-        self._last_off_mono = 0.0
-        self._hold_until = now_m + self.wake_hold
-        log.info("恢复屏幕：%s", detail)
-        self._set_state(State.PRESENT, detail)
-
-    def _apply_presence(self, now_m: float, frame=None) -> None:  # noqa: ANN001
-        if self.paused:
+    def _apply_presence(self, now_m: float, display: int | None) -> None:
+        if self.paused or self._test_cover_until is not None:
             return
-        display = self.watcher.state if self.watcher else None
 
-        if self.state is State.HIDDEN:
-            if self._wake_watch(now_m, display):
-                return
+        if self.state in (State.CONCEALING, State.HIDDEN):
             if self.auto_restore and self.present:
                 if self._owner_ok():
-                    self._restore_screen(now_m, display)
+                    who = "检测到本人" if self._owner_required() else "检测到人"
+                    self._restore_cover(now_m, display, f"{who}，自动恢复")
                 else:
                     detail = (
                         "有别人的脸，不自动恢复"
@@ -637,36 +565,21 @@ class PresenceController(threading.Thread):
                     )
                     if detail != self.detail:
                         log.info("%s", detail)
-                        self._set_state(State.HIDDEN, detail)
-                return
-            self._release_cover_if_awake(now_m, display)
+                        self._set_state(self.state, detail)
             return
 
         if self.present:
             self._absent_since = None
-            self._pending_off = None
             if self.state is not State.PRESENT:
                 self._set_state(State.PRESENT, "检测到人")
             return
 
-        if now_m < self._hold_until:
+        if now_m < self._hold_until or self._panel_reveal_at is not None:
             # Just recovered (face or key press): give the user room to work
             # instead of blacking out again one second later.
             self._absent_since = None
             if self.state is not State.PRESENT:
                 self._set_state(State.PRESENT, "刚恢复，暂不遮盖")
-            return
-
-        if now_m < self._fading_off_until:
-            # A key press during the fade cancels the whole thing.
-            if screen.last_input_tick() != self._cover_input_tick:
-                self._cover_token += 1
-                self._fading_off_until = 0.0
-                self._finish_recovery(now_m, "键鼠操作，取消遮盖")
-            return
-
-        if self._pending_off is not None:
-            self._resolve_pending_off(now_m, display)
             return
 
         idle = screen.last_input_idle_seconds()
@@ -691,122 +604,114 @@ class PresenceController(threading.Thread):
             if self.state is State.ABSENT and self.detail != "冷却中，稍后重试":
                 self._set_state(State.ABSENT, "冷却中，稍后重试")
             return
-        self._activate_cover(now_m, display)
+        if self.action == self._active_action and not self._stop.is_set():
+            self._activate_cover()
 
     # -- distance-driven blur ----------------------------------------------
-    def _apply_distance_blur(self, now_m: float) -> None:
-        """Distance mode: every distance maps to its own blur strength.
-
-        Unlike ``blur`` this never conceals because "nobody is here" -- the user
-        keeps working at a normal distance and the picture gets progressively
-        blurred as they step back, so somebody behind them cannot read it.
-
-        The blur and the brightness are driven by *distance alone*: no second
-        snapshot is taken while they move, only its strength changes, with a
-        short slide between two neighbouring steps.
-        """
-        if self.action != "distance":
-            return
+    def _apply_distance_blur(self, frame: np.ndarray, now_m: float) -> None:
+        """Map a usable camera frame to a distance step or full protection."""
         if (
             self.overlay is None
             or self.distance is None
             or not self.distance.calibrated
             or self.dry_run
+            or self.paused
+            or now_m < self._hold_until
+            or (now_m < self._grace_until and not self._distance_covering)
         ):
             return
-        faces = [f for f in getattr(self.detector, "last_faces", []) if f.frontal]
+        detected_faces = getattr(self.detector, "last_faces", None)
+        if detected_faces is None:
+            return  # Person detection cannot estimate distance from a face.
+        faces = [face for face in detected_faces if face.frontal]
+        self.owner_seen = False
         if not faces:
-            faces = list(getattr(self.detector, "last_faces", []) or [])
-        if not faces:
-            # Nobody in sight: the distance is simply unknown. Holding the
-            # current step keeps a turned head (or a cold start) from slamming
-            # the screen; walking away already crosses the stronger steps while
-            # the face is still detected -- and at ~2.5 m it gets too small to
-            # detect only *after* the strongest step.
-            log.debug("距离模式：画面里没有脸，保持第 %d 档", self._distance_level)
-            return
-        face = max(faces, key=lambda f: f.box.x2 - f.box.x1)
-        dist = self.distance.estimate(face.box.x2 - face.box.x1)
-        if dist is None:
-            return
+            self._distance_recovery_pending = True
+            self._identify_at = 0.0
+        elif self._distance_recovery_pending:
+            if not self.auto_restore:
+                faces = []
+            elif self._owner_required():
+                faces = self._match_owner_faces(frame, faces, now_m)
+                self.owner_seen = bool(faces)
+
+        dist = None
+        if faces:
+            width = max(face.box.x2 - face.box.x1 for face in faces)
+            dist = self.distance.estimate(width)
+            if dist is None:
+                return
+        level = (
+            len(self.distance_steps) - 1
+            if dist is None
+            else self._level_for(dist / max(0.1, self.distance.baseline_m))
+        )
         self.distance_now = dist
-        level = self._level_for(dist / max(0.1, self.distance.baseline_m))
-        log.debug(
-            "距离模式：%d 张脸，脸宽 %.0fpx，约 %.2f 米，档位 %d",
-            len(faces),
-            face.box.x2 - face.box.x1,
-            dist,
-            level,
-        )
-        if level == self._distance_level:
-            return
-        self._distance_level = level
         step = self.distance_steps[level]
-        self._apply_distance_step(
-            level, float(step.get("radius", 0)), float(step.get("dim", 1.0)), dist
-        )
+        radius = float(step.get("radius", 0))
+        if level != self._distance_level or (radius > 0 and not self.overlay.is_visible()):
+            if radius > 0 and now_m < self._distance_retry_at:
+                return
+            if not self._apply_distance_step(
+                radius, float(step.get("dim", 1.0)), face_lost=dist is None,
+            ):
+                self._distance_retry_at = time.monotonic() + DISTANCE_RETRY_SECONDS
+                return
+            self._distance_level = level
+            self._distance_retry_at = 0.0
+            log.info("距离模糊：第 %d/%d 档", level + 1, len(self.distance_steps))
+        if dist is not None:
+            self._distance_recovery_pending = False
 
     def _level_for(self, ratio: float) -> int:
-        """Distance ratio -> step index, with hysteresis at the boundaries.
-
-        Without it a face hovering on a threshold would flip between two steps
-        (and slide the screen twice a second).
-        """
-        steps = self.distance_steps
+        """Use the same distance thresholds in both directions."""
         level = 0
-        for i, step in enumerate(steps):
+        for i, step in enumerate(self.distance_steps):
             if ratio >= float(step.get("ratio", 99.0)):
                 level = i
-        current = self._distance_level
-        if current < 0 or level == current:
-            return level
-        if level > current:
-            if ratio < float(steps[level].get("ratio", 99.0)) * 1.05:
-                return current
-        elif ratio > float(steps[current].get("ratio", 99.0)) * 0.95:
-            return current
         return level
 
-    def _apply_distance_step(
-        self, level: int, radius: float, dim: float, dist: float | None = None
-    ) -> None:
-        """Move to one distance step: blur and brightness slide together."""
+    def _apply_distance_step(self, radius: float, dim: float, *, face_lost: bool) -> bool:
+        """Apply a step, reusing the snapshot while the overlay is visible."""
         if self.overlay is None:
-            return
-        metres = dist or self.distance_now or 0.0
+            return False
+        fade_ms = DISTANCE_LOSS_FADE_MS if face_lost else LEVEL_FADE_MS
         if radius <= 0:
             if self._distance_covering:
                 self.overlay.hide()
                 self._distance_covering = False
-            if self.brightness is not None:
-                self.brightness.fade_to(1.0, LEVEL_FADE_MS)
-            log.info("距离 %.2f 米：清晰（第 1 档）", metres)
-            return
-        if self.brightness is not None:
-            self.brightness.fade_to(dim, LEVEL_FADE_MS)
-        if self._distance_covering and self.overlay.is_visible():
-            self.overlay.set_level(radius, COVER_IMAGE_DIM, animate_ms=LEVEL_FADE_MS)
-            log.info(
-                "距离 %.2f 米：第 %d/%d 档，半径 %.0f，亮度 %.0f%%",
-                metres,
-                level + 1,
-                len(self.distance_steps),
-                radius,
-                dim * 100,
-            )
-            return
-        self._distance_covering = True
-        if self.overlay.show(radius=radius, dim=COVER_IMAGE_DIM, hint=""):
-            log.info(
-                "距离 %.2f 米：第 %d/%d 档，半径 %.0f，亮度 %.0f%%",
-                metres,
-                level + 1,
-                len(self.distance_steps),
-                radius,
-                dim * 100,
-            )
+            dim = 1.0
+        elif self._distance_covering and self.overlay.is_visible():
+            self.overlay.set_level(radius, COVER_IMAGE_DIM, animate_ms=fade_ms)
         else:
-            self._distance_covering = False
+            input_tick = screen.last_input_tick()
+            if not self.overlay.show(
+                radius=radius, dim=COVER_IMAGE_DIM, hint="",
+                fade_in_ms=fade_ms if face_lost else None,
+            ):
+                self.overlay.hide()
+                return False
+            if self.action != "distance":
+                self.overlay.hide()
+                return False
+            self._cover_input_tick = input_tick
+            self._distance_covering = True
+        if self.brightness is not None:
+            self.brightness.fade_to(dim, fade_ms)
+        return True
+
+    def _restore_distance_on_input(self, now_m: float) -> None:
+        input_tick = screen.last_input_tick()
+        if input_tick < 0 or input_tick == self._cover_input_tick:
+            return
+        self._hide_cover()
+        self._distance_level = -1
+        self._distance_recovery_pending = False
+        self._distance_retry_at = 0.0
+        self.distance_now = None
+        self._hold_until = now_m + self.wake_hold
+        if self._camera_ok:
+            self._set_state(State.PRESENT, "键鼠操作，解除距离模糊")
 
     def calibrate_distance(self, meters: float | None = None) -> bool:
         """Remember the current face width as the reference distance."""
@@ -828,13 +733,10 @@ class PresenceController(threading.Thread):
             self.distance_note = "标定失败"
         return ok
 
-    def set_distance_mode(self, enabled: bool) -> None:
-        """Kept for the settings window: ``action`` is what really drives it."""
-        if enabled == (self.action == "distance"):
-            return
-        self.set_action("distance" if enabled else "blur")
-
     # -- people / identity -------------------------------------------------
+    def _owner_required(self) -> bool:
+        return self.require_owner and self.owner is not None and self.owner.enrolled
+
     def _owner_ok(self) -> bool:
         """May this face wake the screen?
 
@@ -843,41 +745,35 @@ class PresenceController(threading.Thread):
         "privacy" would mean nothing. The keyboard/mouse path still works, so a
         bad recognition result can never leave the user locked out.
         """
-        if not self.require_owner:
-            return True
-        if self.recognizer is None or self.owner is None or not self.owner.enrolled:
-            return True
-        return self.owner_seen
+        return not self._owner_required() or self.owner_seen
 
     def _identify(self, frame, now_m: float) -> None:  # noqa: ANN001
-        """Match detected faces against the enrolled owner.
-
-        Only runs while the screen is concealed (that is the only moment the
-        answer matters), and it is reset to False the instant no frontal face is
-        in sight -- a stale "this is me" would let a stranger wake the screen.
-        """
-        if self.recognizer is None or self.owner is None or not self.owner.enrolled:
-            self.owner_seen = False
-            self.stranger_count = 0
-            return
-        if not self.require_owner:
-            # recognition switched off: nobody is compared, any face may wake it
-            self.owner_seen = False
-            self.stranger_count = 0
-            return
-        if self.state is not State.HIDDEN:
-            self.owner_seen = False
+        """Allow an automatic wake only with a match from this detection."""
+        self.owner_seen = False
+        if (
+            self.state not in (State.CONCEALING, State.HIDDEN)
+            or not self.auto_restore
+            or not self._owner_required()
+            or self.paused
+            or self._test_cover_until is not None
+        ):
+            self._identify_at = 0.0
             self.stranger_count = 0
             return
         faces = [f for f in getattr(self.detector, "last_faces", []) if f.frontal]
-        if not faces:
-            self.owner_seen = False
+        self.owner_seen = bool(self._match_owner_faces(frame, faces, now_m))
+
+    def _match_owner_faces(
+        self, frame: np.ndarray, faces: list[FaceInfo], now_m: float
+    ) -> list[FaceInfo]:
+        if self.recognizer is None or not faces:
+            self._identify_at = 0.0
             self.stranger_count = 0
-            return
+            return []
         if now_m - self._identify_at < self.identify_interval:
-            return
+            return []
         self._identify_at = now_m
-        owner_hit = False
+        matches = []
         strangers = 0
         for face in faces:
             if face.raw is None:
@@ -886,17 +782,19 @@ class PresenceController(threading.Thread):
             if feat is None:
                 continue
             if self.recognizer.matches(feat, self.owner.feature):
-                owner_hit = True
+                matches.append(face)
             else:
                 strangers += 1
-        self.owner_seen = owner_hit
         self.stranger_count = strangers
+        return matches
 
     def _watch_people(self, now_m: float) -> None:
         """Show a small on-screen notice while more than one face looks here."""
-        if self.hud is None or not self.multi_notice:
+        if self.hud is None:
             return
-        if self.paused or self.state in (State.HIDDEN, State.DISARMED):
+        if not self.multi_notice or self.paused or self.state in (
+            State.CONCEALING, State.HIDDEN, State.DISARMED
+        ):
             if self._hud_shown:
                 self.hud.hide()
                 self._hud_shown = False
@@ -931,10 +829,6 @@ class PresenceController(threading.Thread):
             self.enroll_result = "人脸识别未启用"
             return False
         now = time.monotonic()
-        if self.state is State.HIDDEN:
-            # never ask the user to face a black or blurred screen
-            display = self.watcher.state if self.watcher else None
-            self._restore_screen(now, display)
         self._enroll_until = now + float(seconds)
         self._enroll_feats = []
         self._absent_since = None
@@ -990,73 +884,105 @@ class PresenceController(threading.Thread):
         else:
             self.enroll_result = "保存失败"
 
-    def _restore_screen(self, now_m: float, display: int | None) -> None:
-        """A face showed up: undo whatever we did to the screen."""
-        if self.action == "blur":
-            self._hide_cover()
-            log.info("检测到人，自动解除模糊")
-        elif display != 1:
-            self._wake_panel()
-            self._synth_until = now_m + 2.0
-            log.info("检测到人，自动点亮屏幕")
+    def _restore_cover(self, now_m: float, display: int | None, detail: str) -> None:
+        """Cancel the pending cover or wake a panel that received monitor-off."""
+        wake_panel = self._active_action == "off" and (
+            self._pending_off is not None or self.state is State.HIDDEN
+        )
+        if not self.dry_run:
+            if wake_panel:
+                if display != 1 and self.brightness is not None:
+                    self.brightness.set(MIN_FACTOR)
+                screen.wake_display()
+                self._synth_until = now_m + 2.0
+                self._panel_reveal_at = time.monotonic() + 0.20
+            else:
+                self._hide_cover(fade_ms=400)
+        self._off_send_at = None
         self._pending_off = None
+        self._test_cover_until = None
         self._absent_since = None
         self._last_off_mono = 0.0
         self._hold_until = max(self._hold_until, now_m + self.wake_hold)
-        self._grace_until = max(self._grace_until, now_m + 3.0)
-        who = (
-            "检测到本人"
-            if self.require_owner
-            and self.recognizer is not None
-            and self.owner is not None
-            and self.owner.enrolled
-            else "检测到人"
-        )
-        self._set_state(State.PRESENT, f"{who}，自动恢复")
+        log.info("恢复屏幕：%s", detail)
+        self._set_state(State.PRESENT, detail)
 
-    def _release_cover_if_awake(self, now_m: float, display: int | None) -> None:
-        """Remaining cover-release paths that do not come from user input."""
-        if self.action == "off":
-            # off mode is handled by _wake_watch (key press / panel already on)
+    def _service_cover(self, now_m: float, display: int | None) -> None:
+        """Service display deadlines and manual recovery even without a camera frame."""
+        if self._panel_reveal_at is not None and now_m >= self._panel_reveal_at:
+            self._panel_reveal_at = None
+            self._hide_cover(fade_ms=700)
+        if self._test_cover_requested.is_set():
+            self._test_cover_requested.clear()
+            if (
+                self.state not in (State.CONCEALING, State.HIDDEN)
+                and not self._distance_covering
+                and self._panel_reveal_at is None
+                and not self._stop.is_set()
+            ):
+                self._activate_cover()
+                if self.state in (State.CONCEALING, State.HIDDEN):
+                    self._test_cover_until = time.monotonic() + 3.0
+                return
+        if self.state not in (State.CONCEALING, State.HIDDEN):
             return
 
-        # blur mode: the overlay is dismissed by mouse movement over it, or by
-        # any input (checked through the system idle timer as a fallback).
-        overlay_visible = self.overlay is not None and self.overlay.is_visible()
-        if not overlay_visible:
-            self._absent_since = now_m
-            self._set_state(State.ABSENT, "遮罩已解除，重新计时")
+        input_tick = screen.last_input_tick()
+        if input_tick >= 0 and input_tick != self._cover_input_tick and now_m >= self._synth_until:
+            self._restore_cover(now_m, display, "键鼠操作，恢复屏幕")
             return
-        if self.blur_auto_hide > 0 and now_m - self._cover_since >= self.blur_auto_hide:
-            self._hide_cover()
-            self._absent_since = now_m
-            self._set_state(State.ABSENT, "遮罩超时自动解除")
-
-    def _activate_cover(self, now_m: float, display: int | None) -> None:
+        if self.enrolling:
+            self._restore_cover(now_m, display, "开始录入人脸，恢复屏幕")
+            return
         if self.dry_run:
-            what = "关闭屏幕" if self.action == "off" else "模糊屏幕"
+            return
+        if self._test_cover_until is not None and now_m >= self._test_cover_until:
+            self._restore_cover(now_m, display, "遮盖测试结束，恢复屏幕")
+            return
+        if self._active_action != "off":
+            if self.overlay is None or not self.overlay.is_visible():
+                self._restore_cover(now_m, display, "遮罩已解除，重新计时")
+            elif (
+                self._test_cover_until is None
+                and self.blur_auto_hide > 0
+                and now_m - self._cover_since >= self.blur_auto_hide
+            ):
+                self._hide_cover()
+                self._absent_since = now_m
+                self._set_state(State.ABSENT, "遮罩超时自动解除")
+            elif self._backlight_dim_at is not None and now_m >= self._backlight_dim_at:
+                self._backlight_dim_at = None
+                self.backlight.dim()
+        elif self._off_send_at is not None:
+            if self.paused:
+                self._restore_cover(now_m, display, "已暂停，取消关屏")
+            elif now_m >= self._off_send_at and self.action == self._active_action:
+                self._send_off()
+        elif self._pending_off is not None:
+            self._resolve_pending_off(now_m, display)
+
+    def _activate_cover(self) -> None:
+        self._cover_input_tick = screen.last_input_tick()
+        if self.dry_run:
+            what = "关闭屏幕" if self._active_action == "off" else "模糊屏幕"
             log.info("[dry-run] 画面无人 %.0f 秒，本应%s", self.absence_seconds, what)
-            self._set_state(State.HIDDEN, f"dry-run {self.action}")
+            self._set_state(State.HIDDEN, f"dry-run {self._active_action}")
             return
 
-        if self.action == "blur":
+        if self._active_action != "off":
             # Dim first: show() blocks until its fade-in finished, so dimming
             # afterwards would visibly blur first and darken second.
             if self.dim_screen and self.brightness is not None:
                 self.brightness.fade_to(self.dim_level, self.dim_fade_ms)
-            if self.dim_screen and self.backlight is not None:
-                self._schedule_backlight_dim()
             if self.overlay is None or not self.overlay.show():
-                if self.brightness is not None:
-                    self.brightness.fade_to(1.0, 300)
-                if self.backlight is not None:
-                    self.backlight.restore()
-                self._last_off_mono = now_m
+                self._hide_cover(fade_ms=300)
+                self._last_off_mono = time.monotonic()
                 log.warning("模糊遮罩显示失败")
                 self._set_state(State.ABSENT, "遮罩失败，稍后重试")
                 return
-            self._cover_since = now_m
-            self._cover_input_tick = screen.last_input_tick()
+            self._cover_since = time.monotonic()
+            if self.dim_screen and self.backlight is not None:
+                self._backlight_dim_at = self._cover_since + self.backlight_delay
             self._apply_energy_state(covered=True)
             self._set_state(State.HIDDEN, "屏幕已模糊")
             return
@@ -1068,131 +994,77 @@ class PresenceController(threading.Thread):
             # Pre-dim BEFORE the panel goes dark. Windows often lights the panel
             # itself when the user presses a key, so dimming at wake time comes
             # too late and the user gets a full-brightness flash.
-            self.brightness.set(0.08)
+            self.brightness.set(MIN_FACTOR)
+        shown = False
         if self.overlay is not None:
-            old_fade = getattr(self.overlay, "fade_in_ms", 300)
-            if self.off_fade_ms > 0:
-                self.overlay.fade_in_ms = self.off_fade_ms
-            try:
-                shown = self.overlay.show(black=True)
-            finally:
-                self.overlay.fade_in_ms = old_fade
-            if shown:
-                self._cover_token += 1
-                token = self._cover_token
-                self._cover_input_tick = screen.last_input_tick()
-                self._fading_off_until = now_m + max(0.35, self.off_fade_ms / 1000.0) + 0.2
-                self._set_state(State.ABSENT, "渐暗，准备关屏")
-                threading.Timer(0.12, self._send_off, args=(token,)).start()
-                return
+            shown = self.overlay.show(black=True, fade_in_ms=self.off_fade_ms)
+            if not shown:
+                self.overlay.hide()
+        self._off_send_at = time.monotonic() + (0.12 if shown else 0.0)
+        self._set_state(State.CONCEALING, "准备关屏")
 
-        self._send_off(None)
-
-    def _send_off(self, token: int | None) -> None:
-        """Broadcast the monitor-off request (possibly from a fade timer)."""
-        if token is not None and token != self._cover_token:
-            return  # superseded while the screen was fading out
+    def _send_off(self) -> None:
         if self._stop.is_set():
             return
-        self._fading_off_until = 0.0
-        now_m = time.monotonic()
-        ok = screen.monitor_off()
-        if not ok:
-            self._last_off_mono = now_m
+        self._off_send_at = None
+        if not screen.monitor_off():
+            self._last_off_mono = time.monotonic()
+            self._test_cover_until = None
             log.warning("关屏广播失败")
             self._hide_cover()  # drop the black curtain: it must not be left up
             self._set_state(State.ABSENT, "关屏失败，稍后重试")
             return
-        self._cover_input_tick = screen.last_input_tick()
         display = self.watcher.state if self.watcher else None
         if display is None:
             log.info("已发送关屏指令（无法校验显示状态）")
             self._set_state(State.HIDDEN, "已发送关屏指令")
             return
-        self._pending_off = now_m
-        self._set_state(State.ABSENT, "关屏指令已发送，等待确认")
-
-    def _wake_panel(self, dim_first: bool = True) -> None:
-        """Bring the panel back at low brightness, then fade up.
-
-        Order matters: setting the gamma *before* waking means the panel emits
-        its first light already dimmed, so there is no bright flash.
-        """
-        if self.backlight is not None:
-            self.backlight.restore()
-        if dim_first and self.brightness is not None:
-            self.brightness.set(0.08)
-        screen.wake_display()
-        threading.Thread(
-            target=self._fade_in_panel, args=(dim_first,), name="panel-fade-in", daemon=True
-        ).start()
-
-    def _fade_in_panel(self, dim_first: bool = True) -> None:
-        time.sleep(0.20)  # let the panel start emitting before we show anything
-        if self._stop.is_set():
-            return
-        if self.overlay is not None:
-            # always hide, even if we think it is not visible: a stuck curtain
-            # would leave the user staring at a black screen
-            self.overlay.hide()
-        if self.brightness is not None:
-            self.brightness.fade_to(1.0, 700)
+        self._pending_off = time.monotonic()
+        self._set_state(State.CONCEALING, "关屏指令已发送，等待确认")
 
     def _resolve_pending_off(self, now_m: float, display: int | None) -> None:
-        if display in (0, 2):
+        if display == 0:
             self._pending_off = None
-            self._cover_input_tick = screen.last_input_tick()
             log.info("屏幕已关闭（显示器状态=%s）", display)
             self._set_state(State.HIDDEN, "屏幕已关闭")
             return
-        if display in (1,) and screen.last_input_tick() != self._cover_input_tick:
-            # the user pressed something before the panel even went dark
-            log.info("关屏前收到键鼠操作，取消本次遮盖")
-            self._finish_recovery(now_m, "键鼠操作，取消遮盖")
-            return
         if now_m - (self._pending_off or 0) > 3.0:
             self._pending_off = None
+            self._test_cover_until = None
             self._last_off_mono = now_m
             self._hide_cover()  # the panel never went dark, so lift the curtain
             log.warning("关屏指令 3 秒内未生效（显示器状态=%s）", display)
             self._set_state(State.ABSENT, "关屏未生效，进入冷却")
 
-    def _hide_cover(self) -> None:
-        self._cancel_backlight_dim()
+    def _reset_cover(self) -> None:
+        if self.dry_run:
+            return
+        if self._active_action == "off" and (
+            self._pending_off is not None or self.state is State.HIDDEN
+        ):
+            screen.wake_display()
+        self._off_send_at = None
+        self._pending_off = None
+        self._panel_reveal_at = None
+        self._test_cover_until = None
+        self._hide_cover()
+
+    def _hide_cover(self, fade_ms: int = 0) -> None:
+        self._backlight_dim_at = None
         self._distance_covering = False
         if self.brightness is not None:
-            self.brightness.set(1.0)  # hard-restore: no lingering dark screen
+            if fade_ms > 0:
+                self.brightness.fade_to(1.0, fade_ms)
+            else:
+                self.brightness.set(1.0)
         if self.backlight is not None:
             self.backlight.restore()
         if self.overlay is not None:
             self.overlay.hide()
         self._apply_energy_state(covered=False)
 
-    def _schedule_backlight_dim(self) -> None:
-        """Lower the backlight later, when the user is gone for sure."""
-        if self.backlight is None or self.backlight_delay <= 0:
-            if self.backlight is not None:
-                self.backlight.dim()
-            return
-        self._cancel_backlight_dim()
-        timer = threading.Timer(self.backlight_delay, self._do_backlight_dim)
-        timer.daemon = True
-        self._backlight_timer = timer
-        timer.start()
-
-    def _do_backlight_dim(self) -> None:
-        self._backlight_timer = None
-        if self.state is State.HIDDEN and self.backlight is not None:
-            self.backlight.dim()
-
-    def _cancel_backlight_dim(self) -> None:
-        timer = self._backlight_timer
-        self._backlight_timer = None
-        if timer is not None:
-            timer.cancel()
-
     def _apply_energy_state(self, covered: bool) -> None:
-        if covered and self.action in ("blur", "distance") and self.blur_keep_display_awake:
+        if covered and self._active_action in ("blur", "distance") and self.blur_keep_display_awake:
             screen.set_execution_state(system_awake=True, display_awake=True)
         else:
             screen.set_execution_state(
@@ -1208,8 +1080,11 @@ class PresenceController(threading.Thread):
             return
         text = f"{state.value}｜{detail}" if detail else state.value
         log.debug("状态 -> %s", text)
+        self._notify_state()
+
+    def _notify_state(self) -> None:
         if self.on_state:
             try:
-                self.on_state(state, detail)
+                self.on_state(self.state, self.detail)
             except Exception:  # pragma: no cover
                 log.exception("on_state 回调异常")

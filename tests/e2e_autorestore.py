@@ -50,7 +50,7 @@ class SwitchDetector:
         return Detection(self.present)
 
 
-def run_case(auto_restore: bool) -> tuple[int, int]:
+def run_case(auto_restore: bool) -> tuple[int, int, State]:
     cfg = load_config(ROOT / "config.json")
     cfg["behavior"].update(
         action="off",
@@ -72,10 +72,12 @@ def run_case(auto_restore: bool) -> tuple[int, int]:
     concealed = len(off_calls)
     detector.present = True
     time.sleep(1.2)
-    state = controller.state
+    state, wakes = controller.state, len(wake_calls)
     controller.stop()
     controller.join(2.0)
-    return concealed, len(wake_calls), state
+    if state is State.HIDDEN:
+        assert len(wake_calls) == wakes + 1, "Stopping the controller wakes the display"
+    return concealed, wakes, state
 
 
 def main() -> int:
@@ -85,7 +87,7 @@ def main() -> int:
 
     concealed2, wakes2, state2 = run_case(False)
     print(f"auto_restore=off: concealed={concealed2} wake_calls={wakes2} state={state2.name}")
-    ok2 = wakes2 == 0
+    ok2 = concealed2 >= 1 and wakes2 == 0 and state2 is State.HIDDEN
 
     ok = ok1 and ok2
     print("RESULT:", "ok" if ok else "FAIL")
