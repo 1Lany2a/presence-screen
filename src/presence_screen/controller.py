@@ -115,6 +115,8 @@ class PresenceController(threading.Thread):
             ]
         )
         self._distance_level = -1
+        self._preview_until = 0.0
+        self._preview_active = False
         people_cfg = cfg.get("people", {}) or {}
         rec_cfg = cfg.get("recognition", {}) or {}
         self.multi_notice = bool(people_cfg.get("multi_notice", True))
@@ -178,6 +180,7 @@ class PresenceController(threading.Thread):
         self._stop.set()
 
     def pause(self, seconds: float | None) -> None:
+        self.set_level_preview(False)
         with self._lock:
             if seconds is None:
                 self._paused_forever = True
@@ -199,7 +202,33 @@ class PresenceController(threading.Thread):
         """Request a mode change to be applied by the controller thread."""
         action = action.lower()
         if action in ("off", "blur", "distance"):
+            if action != "distance":
+                self.set_level_preview(False)
             self.action = action
+
+    @property
+    def preview_seconds(self) -> int:
+        remaining = self._preview_until - time.monotonic()
+        return max(1, int(remaining + .999)) if remaining > 0 else 0
+
+    def set_level_preview(self, enabled: bool) -> None:
+        allowed = enabled and self.action == "distance" and not self.paused
+        self._preview_until = time.monotonic() + 60 if allowed else 0.0
+
+    def _sync_level_preview(self) -> None:
+        # Only the controller thread changes overlay and gamma state.
+        active = self._active_action == "distance" and bool(self.preview_seconds)
+        if active == self._preview_active:
+            return
+        self._preview_active = active
+        if active and (self._distance_covering or self._test_cover_until is not None):
+            self._reset_cover()
+            self._set_state(State.PRESENT, "档位预览")
+        self._distance_level = -1
+        self._distance_recovery_pending = False
+        self._distance_retry_at = 0.0
+        self.distance_now = None
+        self._notify_state()
 
     def request_cover_test(self) -> None:
         if not self.dry_run:
@@ -320,6 +349,8 @@ class PresenceController(threading.Thread):
         if self.paused:
             return "已暂停"
         if self.action == "distance":
+            if self.preview_seconds:
+                return "档位预览中 · 屏幕保持清晰"
             if self.distance is not None and not self.distance.calibrated:
                 return "按距离模糊（还没标定）"
             if self._distance_recovery_pending:
@@ -359,27 +390,10 @@ class PresenceController(threading.Thread):
     def camera_ok(self) -> bool:
         return self._camera_ok
 
-    def status_ascii(self) -> str:
-        """ASCII status for cv2 overlays (OpenCV cannot render CJK)."""
-        if self.paused:
-            return "paused"
-        if self.action == "distance":
-            if self._distance_recovery_pending:
-                return "distance protection"
-            if self.distance_now:
-                return f"distance {self.distance_now:.2f}m"
-            return "distance mode"
-        if self.state is State.ABSENT and self._absent_since is not None:
-            left = max(0.0, self.absence_seconds - (time.monotonic() - self._absent_since))
-            return f"absent, {'off' if self.action == 'off' else 'blur'} in {left:.0f}s"
-        if self.state is State.HIDDEN:
-            base = "screen off" if self.action == "off" else "blurred"
-            return base if self._camera_ok else f"{base} (camera lost)"
-        return {
-            State.STARTING: "starting",
-            State.PRESENT: "present",
-            State.DISARMED: "camera unavailable",
-        }.get(self.state, self.state.name.lower())
+    @property
+    def distance_level(self) -> int | None:
+        """One-based applied or previewed step, or None before measurement."""
+        return self._distance_level + 1 if self._distance_level >= 0 else None
 
     # -- thread body -------------------------------------------------------
     def run(self) -> None:
@@ -406,6 +420,7 @@ class PresenceController(threading.Thread):
         now_m = time.monotonic()
         now_w = time.time()
         self._apply_action_change()
+        self._sync_level_preview()
 
         if (now_w - self._last_wall) - (now_m - self._last_mono) > 10:
             log.info("检测到系统从休眠恢复，重置状态")
@@ -610,12 +625,11 @@ class PresenceController(threading.Thread):
     # -- distance-driven blur ----------------------------------------------
     def _apply_distance_blur(self, frame: np.ndarray, now_m: float) -> None:
         """Map a usable camera frame to a distance step or full protection."""
-        if (
+        if self.distance is None or not self.distance.calibrated or self.paused:
+            return
+        if not self._preview_active and (
             self.overlay is None
-            or self.distance is None
-            or not self.distance.calibrated
             or self.dry_run
-            or self.paused
             or now_m < self._hold_until
             or (now_m < self._grace_until and not self._distance_covering)
         ):
@@ -625,7 +639,7 @@ class PresenceController(threading.Thread):
             return  # Person detection cannot estimate distance from a face.
         faces = [face for face in detected_faces if face.frontal]
         self.owner_seen = False
-        if not faces:
+        if not faces and not self._preview_active:
             self._distance_recovery_pending = True
             self._identify_at = 0.0
         elif self._distance_recovery_pending:
@@ -647,6 +661,9 @@ class PresenceController(threading.Thread):
             else self._level_for(dist / max(0.1, self.distance.baseline_m))
         )
         self.distance_now = dist
+        if self._preview_active:
+            self._distance_level = level
+            return
         step = self.distance_steps[level]
         radius = float(step.get("radius", 0))
         if level != self._distance_level or (radius > 0 and not self.overlay.is_visible()):
@@ -914,6 +931,8 @@ class PresenceController(threading.Thread):
             self._hide_cover(fade_ms=700)
         if self._test_cover_requested.is_set():
             self._test_cover_requested.clear()
+            if self._preview_active:
+                return
             if (
                 self.state not in (State.CONCEALING, State.HIDDEN)
                 and not self._distance_covering

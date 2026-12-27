@@ -178,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg["app"]["log_level"] = "DEBUG"
 
     enable_dpi_awareness()  # the blur overlay must line up with physical pixels
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PresenceScreen.Desktop")
 
     # A 640x480 inference is far too small to gain anything from OpenCV's
     # default thread pool -- it only multiplies CPU time (measured ~4x here).

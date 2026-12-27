@@ -1,82 +1,162 @@
-"""Small control panel: choose what happens when nobody is around, and how fast.
-
-The window lives inside the tray process (one tkinter thread), so changes apply
-immediately and are persisted to config.json.
-"""
+"""Landscape settings panel. Only the UI thread owns Tk objects."""
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import queue
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import font as tkfont
-from tkinter import ttk
+from tkinter import messagebox
 from typing import Callable
 
 from .config import save_config
+from .icon import draw as app_icon
+from .visual import Button, Segments, Surface, Theme, monitor_art
 
 log = logging.getLogger(__name__)
 
-# label, seconds
-GEARS: tuple[tuple[str, float], ...] = (
-    ("10 秒", 10.0),
-    ("30 秒", 30.0),
-    ("1 分钟", 60.0),
-    ("5 分钟", 300.0),
-)
-GUARDS: tuple[tuple[str, float], ...] = (
-    ("关", 0.0),
-    ("2 秒", 2.0),
-    ("5 秒", 5.0),
-    ("10 秒", 10.0),
-    ("30 秒", 30.0),
-)
-# label, interval in seconds
-RATES: tuple[tuple[str, float], ...] = (
-    ("10", 0.1),
-    ("5", 0.2),
-    ("4", 0.25),
-    ("2", 0.5),
-    ("1", 1.0),
-)
+GEARS = (("10 秒", 10), ("30 秒", 30), ("1 分钟", 60), ("5 分钟", 300))
+GUARDS = (("关", 0), ("2 秒", 2), ("5 秒", 5), ("10 秒", 10), ("30 秒", 30))
+RATES = (("1", 1.0), ("2", 0.5), ("4", 0.25), ("5", 0.2), ("10", 0.1))
 ACTIONS = (
-    ("off", "关闭屏幕（省电）"),
-    ("blur", "模糊屏幕（画面还在，但看不清）"),
-    ("distance", "按距离模糊（越远越糊，分档渐变，需标定）"),
+    ("off", "关闭屏幕", "离开后关闭显示器"),
+    ("blur", "模糊屏幕", "离开后模糊并调暗"),
+    ("distance", "距离模糊", "离得越远，画面越模糊"),
 )
+WIDTH, HEIGHT = 912, 520
+
+
+class Seconds:
+    """Custom seconds entry paired with exact-match presets."""
+
+    def __init__(self, parent, y, minimum, maximum, read, commit):
+        ui = parent.ui
+        self.read, self.commit = read, commit
+        self.minimum, self.maximum = minimum, maximum
+        self.frame = Surface(parent, ui, 447, y-17, 86, 34)
+        self.frame.box(0, 0, 86, 34, "card", ui.radius("well"), "card-line")
+        self.frame.label(66, 17, "秒", "caption", "muted", anchor="center")
+        self.entry = tk.Entry(
+            self.frame, font=ui.font(14), justify="center", relief="flat", bd=0,
+            bg=ui["card"], fg=ui["ink"], insertbackground=ui["ink"], highlightthickness=1,
+            highlightbackground=ui["card"], highlightcolor=ui["focus"],
+            selectbackground=ui["signal"], selectforeground=ui["panel"],
+        )
+        p = ui.px
+        self.entry.place(x=p(5), y=p(4), width=p(47), height=p(26))
+        self.entry.bind("<FocusIn>", self._start)
+        self.entry.bind("<Return>", lambda _: parent.focus_set())
+        self.entry.bind("<FocusOut>", self._finish)
+        self.entry.bind("<Escape>", self._cancel)
+        self.editing = False
+        self.sync()
+
+    def _start(self, _event):
+        self.before = self.entry.get()
+        self.editing = True
+
+    def _finish(self, _event):
+        if not self.editing:
+            return
+        self.editing = False
+        text = self.entry.get().strip()
+        if text != self.before and text.isdecimal() and len(text) <= 5:
+            self.commit(max(self.minimum, min(self.maximum, int(text))))
+        self.sync()
+
+    def _cancel(self, _event):
+        self.editing = False
+        self.sync()
+        self.frame.focus_set()
+        return "break"
+
+    def sync(self):
+        value = f"{self.read():g}"
+        if not self.editing and value != self.entry.get():
+            self.entry.delete(0, "end")
+            self.entry.insert(0, value)
+
+
+class Angle(Surface):
+    def __init__(self, parent, y, commit, preview):
+        self.preview = preview
+        super().__init__(parent, parent.ui, 192, y-18, 341, 36, focus=True)
+        self.commit = commit
+        self.value = None
+        self.dragging = False
+        self.configure(cursor="hand2")
+        self.bind("<Button-1>", self._move)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Left>", lambda _: self._step(-1))
+        self.bind("<Right>", lambda _: self._step(1))
+        for key in ("<FocusIn>", "<FocusOut>"):
+            self.bind(key, lambda _: self._draw())
+
+    def _move(self, event):
+        self.focus_set()
+        self.dragging = True
+        self.value = min(60, max(5, round(5 + 55 * (event.x/self.ui.scale - 10) / 254)))
+        self._draw()
+        if self.preview:
+            self.preview.show_angle(self.value)
+
+    def _release(self, _event):
+        self.dragging = False
+        self.commit(self.value)
+        if self.preview:
+            self.preview.show_angle(None)
+
+    def destroy(self):
+        if self.dragging and self.preview:
+            self.preview.show_angle(None)
+        super().destroy()
+
+    def _step(self, delta):
+        self.commit(max(5, min(60, self.value + delta)))
+
+    def sync(self, value):
+        if not self.dragging and self.value != value:
+            self.value = value
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        self.images.clear()
+        x = 10 + 254 * max(0, min(1, (self.value - 5) / 55))
+        self.box(10, 16, 254, 4, "line", 2)
+        self.box(10, 16, max(4, x-10), 4, "signal", 2)
+        if self.focus_get() is self:
+            self.box(x-10, 8, 20, 20, "well", 10, "focus")
+        self.box(x-8, 10, 16, 16, "panel", 8, "signal", 3)
+        self.label(340, 18, f"± {self.value:g}°" if self.value else "不限", anchor="e")
 
 
 class SettingsWindow:
     def __init__(
-        self,
-        controller,
-        cfg: dict,
-        config_path: Path,
-        log_dir: str,
-        quit_callback: Callable[[], None],
-        preview=None,
+        self, controller, cfg: dict, config_path: Path, log_dir: str,
+        quit_callback: Callable[[], None], preview=None,
     ) -> None:
-        self.controller = controller
-        self.cfg = cfg
-        self.config_path = config_path
-        self.log_dir = log_dir
-        self.quit_callback = quit_callback
-        self.preview = preview
-
+        self.controller, self.cfg = controller, cfg
+        self.config_path, self.log_dir = config_path, log_dir
+        self.quit_callback, self.preview = quit_callback, preview
         self._queue: queue.Queue[str] = queue.Queue()
-        self._root: tk.Tk | None = None
-        self._geometry = "520x760"
+        self.on_theme = None
+        self._root = None
+        self.frame = None
+        self._position = None
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run, name="settings-ui", daemon=True)
+        self._page = "detection"
+        self._distance_page = False
+        self._body = None
+        self._save_error = False
+        self._calibration_result = ""
 
-    # -- public API (any thread) ------------------------------------------
     def start(self) -> bool:
         self._thread.start()
-        self._ready.wait(4.0)
-        return self._ready.is_set()
+        return self._ready.wait(4.0) and self._root is not None
 
     def open(self) -> None:
         self._queue.put("open")
@@ -84,609 +164,401 @@ class SettingsWindow:
     def close(self) -> None:
         self._queue.put("close")
 
-    # -- tk thread ---------------------------------------------------------
     def _run(self) -> None:
         try:
             root = tk.Tk()
-        except Exception:  # pragma: no cover - broken tcl install
-            log.warning("无法创建设置窗口（tkinter 不可用）", exc_info=True)
-            self._ready.set()
-            return
-        self._root = root
-        root.title("人走屏灭 · 设置")
-        root.resizable(False, False)
-        try:
-            dpi = ctypes.windll.user32.GetDpiForSystem()
-        except Exception:  # noqa: BLE001
-            dpi = 96
-        root.tk.call("tk", "scaling", dpi / 72.0)
-
-        try:
-            self._build(root)
-            self._fit(root, 640)
-        except Exception:  # noqa: BLE001
+            root.withdraw()
+            root.title("人走屏灭 · 设置")
+            self._root = root
+            if self.preview:
+                self.preview.dispatch = self._queue.put
+            root.protocol("WM_DELETE_WINDOW", self._hide)
+            root.bind("<Escape>", lambda _: self._hide())
+        except Exception:
             log.exception("设置窗口构建失败")
+            if self._root is not None:
+                self._root.destroy()
+                self._root = None
             self._ready.set()
             return
-        root.protocol("WM_DELETE_WINDOW", self._hide)
-        root.withdraw()
         self._ready.set()
         root.after(100, self._pump)
         root.after(700, self._poll_status)
         root.mainloop()
 
-    def _build(self, root: tk.Tk) -> None:
-        self._font = tkfont.Font(family="Microsoft YaHei UI", size=11)
-        bold = tkfont.Font(family="Microsoft YaHei UI", size=12, weight="bold")
-        small = tkfont.Font(family="Microsoft YaHei UI", size=10)
+    def _build(self, root, scale=None):
+        ui = self.ui = Theme(root, WIDTH, HEIGHT, self.cfg.get("app", {}).get("theme"), scale)
+        if self._position:
+            root.geometry(self._position)
+        self._paint(root)
+        ui.chrome(root)
 
-        frame = ttk.Frame(root, padding=(30, 22, 30, 18))
-        frame.pack(fill="both", expand=True)
-        self.frame = frame
+    def _paint(self, root):
+        ui = self.ui
+        frame = self.frame = Surface(root, ui, 0, 0, WIDTH, HEIGHT, "page")
+        frame.photo(17, 15, app_icon(ui.name == "dark", ui.px(44)))
+        frame.label(70, 36, "人走屏灭", 21, bold=True)
+        frame.rule(173, 27, 1, height=20)
+        self._dot = frame.create_oval(*map(ui.px, (193, 33, 201, 41)), outline="")
+        self._status = frame.label(211, 36, "", 13, width=388)
+        self._preview_btn = Button(frame, 722, 20, 120, "摄像头预览", self._toggle_preview,
+                                   icon="camera", bg="page", h=34)
+        Button(frame, 614, 20, 100, "打开日志", self._open_logs, icon="folder", bg="page", h=34)
+        self._theme_btn = Button(frame, 850, 20, 42, "", self._theme,
+                                 icon="sun" if ui.name == "dark" else "moon", bg="page", h=34)
 
-        def title(text: str) -> None:
-            ttk.Label(frame, text=text, font=bold).pack(anchor="w", pady=(18, 0))
-
-        def sep() -> None:
-            ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=16)
-
-        def hint(text: str) -> None:
-            ttk.Label(
-                frame, text=text, font=small, foreground="#888", wraplength=560, justify="left"
-            ).pack(anchor="w", pady=(6, 0))
-
-        # --- 遮盖方式 -----------------------------------------------------
-        title("无人时，屏幕怎么处理？")
-        self._action_var = tk.StringVar(value=self.controller.action)
-        self._mode_widgets: dict[str, ttk.Radiobutton] = {}
-        for value, label in ACTIONS:
-            rb = ttk.Radiobutton(
-                frame, text=label, value=value, variable=self._action_var,
-                command=self._apply,
+        modes = Surface(frame, ui, 20, 74, 300, 374, "page")
+        modes.panel()
+        modes.label(18, 24, "保护模式", "heading", bold=True)
+        modes.box(12, 60, 276, 300, "well", ui.radius("card")+10, "line")
+        self._modes = {}
+        for i, (key, title, hint) in enumerate(ACTIONS):
+            art = monitor_art(key, (ui.px(60), ui.px(48)))
+            self._modes[key] = Button(
+                modes, 22, 66+i*96, 256, title, lambda k=key: self._set_mode(k),
+                style="mode", art=art, caption=hint, bg="well", h=96,
             )
-            rb.pack(anchor="w", pady=(10, 0), padx=(10, 0))
-            self._mode_widgets[value] = rb
+            self._modes[key].offset = ui.px(66+i*96) - ui.px(66)
 
-        dist_row = ttk.Frame(frame)
-        dist_row.pack(fill="x", pady=(10, 0))
-        self._distance_label = tk.StringVar(value="")
-        ttk.Label(dist_row, textvariable=self._distance_label, font=self._font).pack(side="left")
-        ttk.Button(
-            dist_row, text="记住当前距离", command=self._calibrate_distance
-        ).pack(side="right")
+        panel = self._panel = Surface(frame, ui, 336, 74, 556, 374, "page")
+        panel.panel()
+        self._tabs = {}
+        for i, (key, label) in enumerate((("detection", "检测与触发"), ("privacy", "恢复与隐私"))):
+            self._tabs[key] = Button(panel, 8+i*120, 2, 116, label, lambda k=key: self._show(k),
+                                     style="tab", h=47)
 
-        sep()
+        self._underline = tk.Frame(panel, bg=ui["signal"])
+        self._feedback_icon = frame.icon(29, 483, "check", "muted", 16)
+        self._feedback = frame.label(45, 483, "", 13, "muted")
+        actions = dict(h=36, style="primary", bg="page")
+        self._pause_btn = Button(frame, 524, 464, 112, "暂停保护", self._pause, icon="pause", **actions)
+        Button(frame, 644, 464, 112, "退出程序", self._quit, icon="exit", **actions)
+        Button(frame, 764, 464, 128, "收起到托盘", self._hide, icon="tray", **actions)
+        self._show(self._page)
 
-        # --- 多久算没人 ---------------------------------------------------
-        title("多久算「没人」？")
-        self._gear_var = tk.StringVar(value=self._nearest_gear(self.controller.absence_seconds))
-        self._gear_widgets: dict[str, ttk.Radiobutton] = {}
-        row = ttk.Frame(frame)
-        row.pack(anchor="w", pady=(10, 0), padx=(4, 0))
-        for label, seconds in GEARS:
-            rb = ttk.Radiobutton(
-                row, text=label, value=str(int(seconds)), variable=self._gear_var,
-                command=self._apply_gear,
-            )
-            rb.pack(side="left", padx=(0, 16))
-            self._gear_widgets[str(int(seconds))] = rb
-        self._absence_var = tk.StringVar(value=f"{self.controller.absence_seconds:.0f}")
-        self._absence_spin = ttk.Spinbox(
-            row, from_=1, to=3600, width=5, textvariable=self._absence_var,
-            command=self._apply, increment=1,
-        )
-        self._absence_spin.pack(side="left", padx=(2, 3))
-        self._absence_spin.bind("<Return>", lambda _e: self._apply())
-        self._absence_spin.bind("<FocusOut>", lambda _e: self._apply())
-        ttk.Label(row, text="秒").pack(side="left")
-
-        # --- 检测刷新频率 --------------------------------------------------
-        title("检测刷新频率")
-        self._rate_var = tk.StringVar(value=self._nearest_rate(self.controller.interval))
-        self._rate_widgets: dict[str, ttk.Radiobutton] = {}
-        row = ttk.Frame(frame)
-        row.pack(anchor="w", pady=(10, 0), padx=(4, 0))
-        for label, seconds in RATES:
-            rb = ttk.Radiobutton(
-                row, text=label, value=str(seconds), variable=self._rate_var,
-                command=self._apply_rate,
-            )
-            rb.pack(side="left", padx=(0, 16))
-            self._rate_widgets[str(seconds)] = rb
-        ttk.Label(row, text="次/秒", font=small, foreground="#666").pack(side="left")
-
-        # --- 操作保护时间 ----------------------------------------------------
-        title("操作保护时间")
-        self._guard_var = tk.StringVar(value=self._nearest_guard(self.controller.input_guard))
-        self._guard_widgets: dict[str, ttk.Radiobutton] = {}
-        row = ttk.Frame(frame)
-        row.pack(anchor="w", pady=(10, 0), padx=(4, 0))
-        for label, seconds in GUARDS:
-            rb = ttk.Radiobutton(
-                row, text=label, value=str(int(seconds)), variable=self._guard_var,
-                command=self._apply_guard_gear,
-            )
-            rb.pack(side="left", padx=(0, 14))
-            self._guard_widgets[str(int(seconds))] = rb
-        self._guard_input = tk.StringVar(value=f"{self.controller.input_guard:.0f}")
-        self._guard_spin = ttk.Spinbox(
-            row, from_=0, to=600, width=5, textvariable=self._guard_input,
-            command=self._apply_guard, increment=1,
-        )
-        self._guard_spin.pack(side="left", padx=(2, 3))
-        self._guard_spin.bind("<Return>", lambda _e: self._apply_guard())
-        self._guard_spin.bind("<FocusOut>", lambda _e: self._apply_guard())
-        ttk.Label(row, text="秒").pack(side="left")
-        hint("最近这么多秒内动过键鼠，就一直算「有人在」，不会因为我们看不见你就遮盖")
-
-        # --- 唤醒后保护时间 --------------------------------------------------
-        title("唤醒后保护时间")
-        row = ttk.Frame(frame)
-        row.pack(anchor="w", pady=(10, 0), padx=(4, 0))
-        self._hold_var = tk.StringVar(value=f"{self.controller.wake_hold:.0f}")
-        self._hold_spin = ttk.Spinbox(
-            row, from_=0, to=600, width=5, textvariable=self._hold_var,
-            command=self._apply_hold, increment=1,
-        )
-        self._hold_spin.pack(side="left", padx=(2, 3))
-        self._hold_spin.bind("<Return>", lambda _e: self._apply_hold())
-        self._hold_spin.bind("<FocusOut>", lambda _e: self._apply_hold())
-        ttk.Label(row, text="秒").pack(side="left")
-        hint("刚被唤醒后的这段时间内不会再次遮盖，避免「刚亮又糊上」（0 = 不保护）")
-
-        sep()
-
-        # --- 角度 ----------------------------------------------------------
-        head = ttk.Frame(frame)
-        head.pack(fill="x")
-        ttk.Label(head, text="只认镜头正前方的人脸", font=bold).pack(side="left")
-        self._angle_label = tk.StringVar(value="")
-        ttk.Label(head, textvariable=self._angle_label, font=bold, foreground="#0066cc").pack(
-            side="right"
-        )
-        current_angle = float(getattr(self.controller.detector, "max_angle_deg", 25.0) or 25.0)
-        self._angle_var = tk.DoubleVar(value=max(5.0, min(60.0, current_angle)))
-        slider = ttk.Scale(
-            frame, from_=5, to=60, orient="horizontal", variable=self._angle_var,
-            command=self._on_angle_move,
-        )
-        slider.pack(fill="x", pady=(6, 0))
-        slider.bind("<ButtonRelease-1>", lambda _e: self._apply_angle())
-        self._angle_scale = slider
-        hint("偏离镜头中心线超过这个角度的脸不算（0 = 不限制）")
-        self._on_angle_move(self._angle_var.get())
-
-        self._auto_restore_var = tk.BooleanVar(
-            value=bool(getattr(self.controller, "auto_restore", True))
-        )
-        ttk.Checkbutton(
-            frame,
-            text="看到我的脸就自动点亮 / 恢复屏幕",
-            variable=self._auto_restore_var,
-            command=self._apply_auto_restore,
-        ).pack(anchor="w", pady=(16, 0))
-
-        self._multi_var = tk.BooleanVar(
-            value=bool(self.cfg.get("people", {}).get("multi_notice", True))
-        )
-        ttk.Checkbutton(
-            frame,
-            text="有别人凑到屏幕前时，在屏幕上用文字提醒我",
-            variable=self._multi_var,
-            command=self._apply_people,
-        ).pack(anchor="w", pady=(10, 0))
-
-        sep()
-
-        # --- 本人识别 ------------------------------------------------------
-        title("只让「我本人」唤醒屏幕")
-        owner_row = ttk.Frame(frame)
-        owner_row.pack(fill="x", pady=(10, 0))
-        self._owner_var = tk.StringVar(value="")
-        ttk.Label(owner_row, textvariable=self._owner_var, font=self._font).pack(side="left")
-        self._forget_btn = ttk.Button(
-            owner_row, text="删除", width=6, command=self._forget_owner
-        )
-        self._forget_btn.pack(side="right")
-        self._enroll_btn = ttk.Button(
-            owner_row, text="录入我的脸", width=12, command=self._toggle_enroll
-        )
-        self._enroll_btn.pack(side="right", padx=(0, 8))
-        self._require_owner_var = tk.BooleanVar(
-            value=bool(getattr(self.controller, "require_owner", True))
-        )
-        self._require_owner_cb = ttk.Checkbutton(
-            frame,
-            text="只有我本人能让屏幕恢复（关掉 = 任何人的脸都能唤醒）",
-            variable=self._require_owner_var,
-            command=self._apply_require_owner,
-        )
-        self._require_owner_cb.pack(anchor="w", pady=(12, 0))
-        hint(
-            "开着时必须认出你的脸才自动恢复：认不出、或不是你，都不会恢复。"
-            "按键和鼠标任何时候都能恢复，所以不会被锁死在黑屏上。"
-        )
-
-        sep()
-
-        self._status_var = tk.StringVar(value="")
-        self._status_label = ttk.Label(
-            frame, textvariable=self._status_var, font=self._font, foreground="#555"
-        )
-        self._status_label.pack(anchor="w", pady=(6, 0))
-
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(20, 0))
-        self._preview_btn = ttk.Button(
-            buttons, text="预览窗口", command=self._toggle_preview
-        )
-        self._preview_btn.pack(side="left")
-        if self.preview is None:
-            self._preview_btn.state(["disabled"])
-        ttk.Button(buttons, text="日志", command=self._open_logs).pack(side="left", padx=(10, 0))
-        ttk.Button(buttons, text="退出", command=self._quit).pack(side="left", padx=(10, 0))
-        ttk.Button(buttons, text="关闭", command=self._hide).pack(side="right")
-
-        ttk.Label(
-            frame, text="改动立即生效，并写入 config.json", font=small, foreground="#888",
-        ).pack(anchor="w", pady=(12, 0))
+    def _show(self, page):
+        if page != "detection":
+            self.controller.set_level_preview(False)
+        self._page = page
+        self._distance_page = self.controller.action == "distance"
+        if self._body:
+            self._body.destroy()
+        for key, tab in self._tabs.items():
+            tab.change(active=page == key)
+        p = self.ui.px
+        self._panel.glide(20 if page == "detection" else 140,
+                          lambda x: self._underline.place(x=p(x), y=p(46), width=p(92), height=p(3)))
+        self._body = Surface(self._panel, self.ui, 2, 50, 552, 314)
+        self._entries = []
+        self._groups = []
+        if page == "detection":
+            self._detection()
+        else:
+            self._privacy()
         self._refresh_status()
 
-    def _fit(self, root: tk.Tk, width: int) -> None:
-        """Size the window to its content so nothing gets cut off."""
-        root.update_idletasks()
-        height = root.winfo_reqheight() + 8
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        # Leave room for the taskbar: clamping to 90% of the screen used to cut
-        # the last button row off on a 1600px-tall panel.
-        max_height = max(400, sh - 80)
-        clipped = height > max_height
-        if clipped:
-            log.warning("设置窗口内容高 %d 超过可用高度 %d，将压缩间距", height, max_height)
-        height = min(height, max_height)
-        self._geometry = (
-            f"{width}x{height}+{(sw - width) // 2}+{max(10, (sh - height) // 3)}"
-        )
-        root.geometry(self._geometry)
-        log.info(
-            "设置窗口尺寸: %s（内容高 %d%s）",
-            self._geometry,
-            height,
-            "，已压缩" if clipped else "",
-        )
+    def _row(self, y, title, hint):
+        body = self._body
+        if y > 44:
+            body.rule(18, y-39, 516)
+        body.label(18, y-11, title, bold=True)
+        return body.label(18, y+12, hint, "caption", "muted")
 
-    # -- helpers -----------------------------------------------------------
-    @staticmethod
-    def _nearest_gear(seconds: float) -> str:
-        best = min(GEARS, key=lambda g: abs(g[1] - seconds))
-        return str(int(best[1]))
+    def _options(self, y, options, read, command, seconds=None):
+        width = 245 if seconds else 341
+        body = self._body
+        group = Segments(body, y, width, options, command)
+        self._groups.append((read, group))
+        if seconds:
+            self._entries.append(Seconds(body, y, *seconds, read, command))
 
-    @staticmethod
-    def _nearest_guard(seconds: float) -> str:
-        best = min(GUARDS, key=lambda g: abs(g[1] - seconds))
-        return str(int(best[1]))
+    def _detection(self):
+        c = self.controller
+        if self._distance_page:
+            self._calibration_hint = self._row(42, "基准距离", "")
+            self._calibrate = Button(self._body, 393, 25, 140, "记住当前距离",
+                                     self._calibrate_distance, h=34)
+            self._row(120, "模糊程度", "人脸离开范围后渐变至最深档")
+            n = len(c.distance_steps)
+            self._bars = [self._body.rule(201+i*154/n, 117, 154/n-4, height=6) for i in range(n)]
+            self._level = self._body.label(411, 120, "", 13, anchor="e")
+            self._preview_level = Button(self._body, 423, 103, 110, "预览档位",
+                                         self._toggle_level_preview, h=34)
+        else:
+            self._row(42, "离开倒计时", "持续未检测到人后触发")
+            self._options(42, GEARS, lambda: c.absence_seconds,
+                          lambda n: self._apply("absence_seconds", n), (1, 3600))
+            self._row(120, "键鼠保护", "操作后暂不开始倒计时")
+            self._options(120, GUARDS, lambda: c.input_guard,
+                          lambda n: self._apply("input_guard", n), (0, 600))
+        self._row(198, "检测频率", "每秒检测次数，越低越省电")
+        self._options(198, RATES, lambda: c.interval, lambda n: self._apply("interval", n))
+        self._row(276, "人脸判定范围", "相对镜头中心的最大偏角")
+        self._angle = Angle(self._body, 276, lambda n: self._apply("face_angle", n), self.preview)
+        if not hasattr(c.detector, "max_angle_deg"):
+            self._angle.place_forget()
+            self._body.label(533, 276, "仅适用于人脸检测", color="muted", anchor="e")
 
-    @staticmethod
-    def _nearest_rate(interval: float) -> str:
-        best = min(RATES, key=lambda r: abs(r[1] - interval))
-        return str(best[1])
+    def _privacy(self):
+        c = self.controller
+        body = self._body
+        self._row(36, "人脸自动恢复", "按键或移动鼠标始终可以恢复屏幕")
+        self._restore = Button(body, 490, 20, 46, "", lambda: self._apply("auto_restore", not c.auto_restore),
+                               style="switch")
+        self._row(108, "唤醒后保护", "恢复后暂不遮盖，设为 0 秒可关闭")
+        self._entries.append(Seconds(body, 108, 0, 600, lambda: c.wake_hold,
+                                     lambda n: self._apply("wake_hold", n)))
+        self._row(180, "窥屏提醒", "检测到多人正对屏幕时，在屏幕顶部提醒")
+        self._multi = Button(body, 490, 164, 46, "", self._toggle_notice, style="switch")
+        body.box(14, 218, 524, 92, "well", self.ui.radius("card")+2, "line")
+        body.label(27, 243, "仅本人可自动恢复", bold=True)
+        self._owner_note = body.label(168, 243, "", "caption", "muted")
+        self._owner_switch = Button(body, 490, 227, 46, "", lambda: self._apply("require_owner", not c.require_owner),
+                                    style="switch", bg="well")
+        self._owner_info = body.label(27, 282, "", "caption", "muted")
+        self._forget = Button(body, 348, 266, 64, "删除", self._forget_owner, bg="well")
+        self._enroll = Button(body, 420, 266, 104, "录入我的脸", self._toggle_enroll, bg="well")
 
-    # -- commands ----------------------------------------------------------
-    def _apply(self) -> None:
-        action = self._action_var.get() if self._action_var else "off"
-        try:
-            seconds = max(1.0, float(self._absence_var.get()))
-        except ValueError:
-            seconds = self.controller.absence_seconds
-        self._absence_var.set(f"{seconds:.0f}")
-        self._gear_var.set(self._nearest_gear(seconds))
-        self.controller.set_action(action)
-        self.controller.set_absence_seconds(seconds)
-        self.cfg["behavior"]["action"] = action
-        self.cfg["behavior"]["absence_seconds"] = seconds
+    def _apply(self, key, value):
+        section, name = {
+            "input_guard": ("behavior", "input_guard_seconds"),
+            "wake_hold": ("behavior", "wake_hold_seconds"),
+            "interval": ("detector", "interval_sec"),
+            "require_owner": ("recognition", "require_owner"),
+            "face_angle": ("detector", "max_angle_deg"),
+        }.get(key, ("behavior", key))
+        getattr(self.controller, "set_" + key)(value)
+        group = self.cfg.setdefault(section, {})
+        if key == "face_angle":
+            group = group.setdefault("face", {})
+        group[name] = value
         self._save()
         self._refresh_status()
 
-    def _apply_gear(self) -> None:
-        seconds = float(self._gear_var.get())
-        self._absence_var.set(f"{seconds:.0f}")
-        self._apply()
+    def _set_mode(self, mode):
+        self._calibration_result = ""
+        self._apply("action", mode)
+        if self._page != "detection":
+            self._show("detection")
 
-    def _apply_guard_gear(self) -> None:
-        seconds = float(self._guard_var.get())
-        self._guard_input.set(f"{seconds:.0f}")
-        self._apply_guard()
-
-    def _apply_rate(self) -> None:
-        seconds = float(self._rate_var.get())
-        self.controller.set_interval(seconds)
-        self.cfg.setdefault("detector", {})["interval_sec"] = seconds
+    def _toggle_notice(self):
+        enabled = not self.controller.multi_notice
+        self.controller.multi_notice = enabled
+        self.cfg.setdefault("people", {})["multi_notice"] = enabled
         self._save()
         self._refresh_status()
 
-    def _apply_guard(self) -> None:
+    def _save(self):
         try:
-            seconds = max(0.0, float(self._guard_input.get()))
-        except ValueError:
-            seconds = self.controller.input_guard
-        self._guard_input.set(f"{seconds:.0f}")
-        self.controller.set_input_guard(seconds)
-        self.cfg["behavior"]["input_guard_seconds"] = seconds
+            save_config(self.config_path, self.cfg)
+            self._save_error = False
+        except OSError:
+            self._save_error = True
+            log.warning("写入配置失败", exc_info=True)
+
+    def _theme(self):
+        theme = "dark" if self.ui.name == "light" else "light"
+        self.cfg.setdefault("app", {})["theme"] = theme
         self._save()
+        old = self.frame
+        self._body = None
+        self.ui.recolor(self._root, theme)
+        self._paint(self._root)
+        self._root.update_idletasks()
+        old.destroy()
+        if self.preview:
+            self.preview.recolor(theme)
+        if self.on_theme:
+            self.on_theme(theme)
+
+    def _pause(self):
+        if self.controller.paused:
+            self.controller.resume()
+        else:
+            self.controller.pause(None)
         self._refresh_status()
 
-    def _calibrate_distance(self) -> None:
+    def _calibrate_distance(self):
         try:
-            self.controller.calibrate_distance()
-        except Exception:  # noqa: BLE001 - never break the panel
+            ok = self.controller.calibrate_distance()
+            self._calibration_result = "" if ok else self.controller.distance_note
+        except Exception:
+            self._calibration_result = "标定失败，请稍后重试"
             log.warning("距离标定失败", exc_info=True)
         self._refresh_status()
 
-    def _apply_hold(self) -> None:
-        try:
-            seconds = max(0.0, float(self._hold_var.get()))
-        except ValueError:
-            seconds = self.controller.wake_hold
-        self._hold_var.set(f"{seconds:.0f}")
-        self.controller.set_wake_hold(seconds)
-        self.cfg["behavior"]["wake_hold_seconds"] = seconds
-        self._save()
+    def _toggle_enroll(self):
+        if self.controller.enrolling:
+            self.controller.cancel_enroll()
+        else:
+            self.controller.start_enroll(12.0)
         self._refresh_status()
 
-    def _apply_require_owner(self) -> None:
-        enabled = bool(self._require_owner_var.get())
-        self.controller.set_require_owner(enabled)
-        self.cfg.setdefault("recognition", {})["require_owner"] = enabled
-        self._save()
-        self._refresh_status()
-
-    def _apply_angle(self) -> None:
-        deg = float(round(float(self._angle_var.get())))
-        self.controller.set_face_angle(deg)
-        face_cfg = self.cfg.setdefault("detector", {}).setdefault("face", {})
-        face_cfg["max_angle_deg"] = deg
-        self._save()
-        self._refresh_status()
-
-    def _apply_auto_restore(self) -> None:
-        enabled = bool(self._auto_restore_var.get())
-        self.controller.set_auto_restore(enabled)
-        self.cfg["behavior"]["auto_restore"] = enabled
-        self._save()
-        self._refresh_status()
-
-    def _apply_people(self) -> None:
-        enabled = bool(self._multi_var.get())
-        self.cfg.setdefault("people", {})["multi_notice"] = enabled
-        try:
-            self.controller.multi_notice = enabled
-        except AttributeError:
-            pass
-        self._save()
-        self._refresh_status()
-
-    def _toggle_enroll(self) -> None:
-        try:
-            if getattr(self.controller, "enrolling", False):
-                self.controller.cancel_enroll()
-            else:
-                self.controller.start_enroll(12.0)
-        except Exception:  # noqa: BLE001 - never break the panel
-            log.warning("人脸录入操作失败", exc_info=True)
-        self._refresh_status()
-
-    def _forget_owner(self) -> None:
-        try:
-            self.controller.forget_owner()
-        except Exception:  # noqa: BLE001
-            log.warning("删除本人人脸失败", exc_info=True)
-        self._refresh_status()
-
-    def _distance_text(self) -> str:
-        note = str(getattr(self.controller, "distance_note", "") or "")
-        tracker = getattr(self.controller, "distance", None)
-        if tracker is None:
-            return "距离感应不可用"
-        if not tracker.calibrated:
-            return note or "还没标定：站在平时坐的位置，点右边按钮"
-        now = getattr(self.controller, "distance_now", None)
-        base = f"基准 {tracker.baseline_m:.1f} 米"
-        if now:
-            return f"{base} · 当前约 {now:.2f} 米"
-        return base
-
-    def _owner_text(self) -> str:
-        controller = self.controller
-        if getattr(controller, "enrolling", False):
-            return str(getattr(controller, "enroll_result", "") or "录入中…")
-        owner = getattr(controller, "owner", None)
-        if owner is None:
-            return "未启用（缺少人脸识别模型）"
-        if getattr(controller, "recognizer", None) is None:
-            if owner.enrolled and controller.require_owner:
-                return "已录入 · 识别不可用，请用键鼠恢复"
-            return "人脸识别不可用（缺少模型）"
-        if owner.enrolled:
-            return f"已录入 · {owner.created or '—'}"
-        return str(getattr(controller, "enroll_result", "") or "还没录入（现在任何人的脸都能唤醒）")
-
-    def _save(self) -> None:
-        try:
-            save_config(self.config_path, self.cfg)
-        except OSError:
-            log.warning("写入配置失败", exc_info=True)
-
-    def _refresh_status(self) -> None:
-        if self._status_var is not None:
-            mode = {"off": "关屏", "distance": "按距离模糊"}.get(self.controller.action, "模糊")
-            text = (
-                f"当前状态：{self.controller.status_text()}"
-                f"　·　无人时{mode}　·　{self.controller.absence_seconds:.0f} 秒"
-            )
-            camera_ok = self.controller.camera_ok
-            if not camera_ok:
-                text = "⚠ " + text
-            self._status_var.set(text)
-            if getattr(self, "_status_label", None) is not None:
-                self._status_label.configure(foreground="#555" if camera_ok else "#c0392b")
-            btn = getattr(self, "_preview_btn", None)
-            if btn is not None and self.preview is not None:
-                btn.configure(text="关闭预览" if self.preview.is_open() else "预览窗口")
-            owner_var = getattr(self, "_owner_var", None)
-            if owner_var is not None:
-                owner_var.set(self._owner_text())
-                enrolling = bool(getattr(self.controller, "enrolling", False))
-                self._enroll_btn.configure(text="取消录入" if enrolling else "录入我的脸")
-                owner = getattr(self.controller, "owner", None)
-                enrolled = owner is not None and owner.enrolled
-                self._forget_btn.state(["!disabled"] if enrolled else ["disabled"])
-                cb = getattr(self, "_require_owner_cb", None)
-                if cb is not None:
-                    cb.state(["!disabled"] if enrolled else ["disabled"])
-            dist_label = getattr(self, "_distance_label", None)
-            if dist_label is not None:
-                dist_label.set(self._distance_text())
-            self._sync_widgets()
-
-    def _poll_status(self) -> None:
-        if self._root is not None:
-            if self._root.state() != "withdrawn":
-                self._refresh_status()
-            self._root.after(700, self._poll_status)
-
-    def _sync_widgets(self) -> None:
-        """Pull controller values into the widgets (unless the user is editing)."""
-        root = self._root
-        focused = root.focus_get() if root is not None else None
-
-        def busy(widget) -> bool:  # noqa: ANN001
-            return widget is not None and str(widget) == str(focused)
-
-        var = getattr(self, "_auto_restore_var", None)
-        if var is not None and bool(var.get()) != bool(self.controller.auto_restore):
-            var.set(bool(self.controller.auto_restore))
-
-        require_var = getattr(self, "_require_owner_var", None)
-        if require_var is not None and bool(require_var.get()) != bool(
-            getattr(self.controller, "require_owner", True)
-        ):
-            require_var.set(bool(getattr(self.controller, "require_owner", True)))
-
-        rate_var = getattr(self, "_rate_var", None)
-        if rate_var is not None:
-            want = self._nearest_rate(self.controller.interval)
-            if rate_var.get() != want:
-                rate_var.set(want)
-
-        guard = getattr(self, "_guard_input", None)
-        if guard is not None and not busy(getattr(self, "_guard_spin", None)):
+    def _forget_owner(self):
+        if messagebox.askyesno("删除人脸数据", "删除本机保存的人脸特征？\n"
+                               "删除后，任何符合检测条件的人脸都可以触发自动恢复。",
+                               parent=self._root, default="no"):
             try:
-                if abs(float(guard.get()) - self.controller.input_guard) > 0.5:
-                    guard.set(f"{self.controller.input_guard:.0f}")
-            except ValueError:
-                guard.set(f"{self.controller.input_guard:.0f}")
+                self.controller.forget_owner()
+            except OSError:
+                messagebox.showerror("删除失败", "无法删除人脸数据，请检查文件权限。", parent=self._root)
+            self._refresh_status()
 
-        absence = getattr(self, "_absence_var", None)
-        if absence is not None and not busy(getattr(self, "_absence_spin", None)):
-            try:
-                if abs(float(absence.get()) - self.controller.absence_seconds) > 0.5:
-                    absence.set(f"{self.controller.absence_seconds:.0f}")
-            except ValueError:
-                absence.set(f"{self.controller.absence_seconds:.0f}")
+    def _toggle_level_preview(self):
+        self.controller.set_level_preview(not self.controller.preview_seconds)
+        self._refresh_status()
 
-        hold = getattr(self, "_hold_var", None)
-        if hold is not None and not busy(getattr(self, "_hold_spin", None)):
-            try:
-                if abs(float(hold.get()) - self.controller.wake_hold) > 0.5:
-                    hold.set(f"{self.controller.wake_hold:.0f}")
-            except ValueError:
-                hold.set(f"{self.controller.wake_hold:.0f}")
+    def _sync_distance(self):
+        c = self.controller
+        d = c.distance
+        ready = d is not None and d.calibrated
+        available = d is not None and hasattr(c.detector, "max_angle_deg")
+        seconds = c.preview_seconds
+        self._preview_level.change(text=f"结束 · {seconds} 秒" if seconds else "预览档位",
+                                   enabled=bool(seconds or (ready and available and c.camera_ok and not c.paused)))
+        hint = f"已标定 · 基准 {d.baseline_m:g} 米" if ready else "坐在常用位置，正对摄像头进行标定"
+        if not available:
+            hint = "请先启用人脸检测"
+        self._body.update_text(self._calibration_hint, self._calibration_result or hint,
+                               "muted" if ready and not self._calibration_result else "pending")
+        self._calibrate.change(enabled=available and c.camera_ok,
+                               text="重新标定" if ready else "记住当前距离")
+        level = c.distance_level if ready and c.camera_ok and not c.paused else None
+        for i, item in enumerate(self._bars):
+            self._body.itemconfigure(item, fill=self.ui["signal" if i < (level or 0) else "line"])
+        text = f"第 {level} 档" if level else "等待标定" if not ready else "等待检测"
+        self._body.update_text(self._level, text, "ink" if level else "muted")
 
-    def _on_angle_move(self, value: str) -> None:
-        if getattr(self, "_angle_label", None) is not None:
-            self._angle_label.set(f"± {float(value):.0f}°")
+    def _sync_privacy(self):
+        c = self.controller
+        owner = c.owner
+        enrolled = bool(owner and owner.enrolled)
+        available = owner is not None and c.recognizer is not None
+        self._multi.change(active=c.multi_notice)
+        self._restore.change(active=c.auto_restore)
+        self._owner_switch.change(enabled=enrolled and c.auto_restore,
+                                  active=enrolled and c.require_owner and c.auto_restore)
+        self._forget.change(enabled=enrolled and not c.enrolling)
+        self._enroll.change(enabled=c.enrolling or (available and c.camera_ok),
+                            text="取消录入" if c.enrolling else "重新录入" if enrolled else "录入我的脸")
+        note = "只在本机保存人脸特征，不保存照片"
+        if not c.auto_restore:
+            note = "人脸自动恢复已关闭"
+        elif not enrolled:
+            note = "未录入，任何合格人脸均可自动恢复"
+        elif not available and c.require_owner:
+            note = "识别不可用，请用键鼠恢复"
+        elif not c.require_owner:
+            note = "任何合格人脸均可自动恢复"
+        self._body.update_text(self._owner_note, note, "muted")
+        info = c.enroll_result
+        if not available:
+            info = "识别模型不可用" + (" · 已录入" if enrolled else "")
+        elif enrolled and (not info or info.startswith("已录入")):
+            info = "已录入  " + owner.created
+        self._body.update_text(self._owner_info, info or "仅保存特征，不保存照片", "muted")
 
-    def _open_logs(self) -> None:
+    def _refresh_status(self):
+        c = self.controller
+        if self._page == "detection" and self._distance_page != (c.action == "distance"):
+            self._show("detection")
+            return
+        paused, camera_ok = c.paused, c.camera_ok
+        status = c.status_text()
+        if not camera_ok and not paused:
+            status = c.detail or "摄像头不可用"
+        attention = paused or not camera_ok or c.preview_seconds or (c.action == "distance" and
+                                                (not c.distance or not c.distance.calibrated))
+        color = "pending" if attention else "ink"
+        self.frame.update_text(self._status, status, color)
+        self.frame.itemconfigure(self._dot, fill=self.ui[color])
+        self._pause_btn.change(text="恢复保护" if paused else "暂停保护", icon_name="play" if paused else "pause")
+        self._preview_btn.change(enabled=self.preview is not None,
+                                 text="关闭预览" if self.preview and self.preview.is_open() else "摄像头预览")
+        self.frame.update_text(self._feedback,
+                               "保存失败，当前改动仅本次有效" if self._save_error else "设置自动保存",
+                               "pending" if self._save_error else "muted")
+        self.frame.itemconfigure(self._feedback_icon, state="hidden" if self._save_error else "normal")
+        for i, (key, button) in enumerate(self._modes.items()):
+            button.change(active=key == c.action)
+            if button.active:
+                button.master.glide(4 + i*96, self._move_outline, 220)
+        for read, group in self._groups:
+            group.select(read())
+        for entry in self._entries:
+            entry.sync()
+        if self._page == "privacy":
+            self._sync_privacy()
+        else:
+            self._angle.sync(getattr(c.detector, "max_angle_deg", 0))
+            if self._distance_page:
+                self._sync_distance()
+
+    def _move_outline(self, y):
+        for card in self._modes.values():
+            card.move_outline(y)
+
+    def _open_logs(self):
         import os
-
         try:
             os.startfile(self.log_dir)
         except OSError:
-            log.warning("无法打开日志目录")
+            messagebox.showerror("无法打开日志", "请检查日志目录是否存在。", parent=self._root)
 
-    def _toggle_preview(self) -> None:
-        if self.preview is None:
-            return
+    def _toggle_preview(self):
+        if self.preview:
+            self.preview.toggle()
+            self._refresh_status()
+
+    def _quit(self):
+        if messagebox.askyesno("退出人走屏灭", "退出后将停止屏幕保护。确定退出？",
+                               parent=self._root, default="no"):
+            self._hide()
+            self.quit_callback()
+
+    def _hide(self):
+        self.controller.set_level_preview(False)
+        self._root.focus_set()
+        self._root.withdraw()
+        self._release_panel()
+
+    def _release_panel(self):
+        # Avoid retaining the panel's scaled bitmap layers in tray-only use.
+        if self.frame is not None:
+            self._position = "+" + self._root.geometry().split("+", 1)[-1]
+            self.frame.destroy()
+            self.frame = self._body = None
+
+    def _poll_status(self):
         try:
-            if self.preview.is_open():
-                self.preview.close()
-            else:
-                self.preview.open()
-        except Exception:  # noqa: BLE001 - never break the panel
-            log.warning("预览窗口操作失败", exc_info=True)
-        self._refresh_status()
+            if self.frame is not None and self._root.state() == "normal":
+                self._refresh_status()
+        finally:
+            self._root.after(150 if self.controller.preview_seconds else 700, self._poll_status)
 
-    def _quit(self) -> None:
-        self._hide()
-        self.quit_callback()
-
-    def _untop(self) -> None:
-        if self._root is not None:
-            try:
-                self._root.attributes("-topmost", False)
-            except tk.TclError:
-                pass
-
-    def _hide(self) -> None:
-        if self._root is not None:
-            self._root.attributes("-topmost", False)
-            self._root.withdraw()
-
-    def _collect_points(self) -> None:
-        """Screen coordinates of the controls, for automated click tests."""
-        def mid(widget) -> tuple[int, int]:  # noqa: ANN001
-            return (
-                widget.winfo_rootx() + widget.winfo_width() // 2,
-                widget.winfo_rooty() + widget.winfo_height() // 2,
-            )
-
-        points: dict[str, tuple] = {}
-        for key, widget in getattr(self, "_mode_widgets", {}).items():
-            points[f"mode:{key}"] = mid(widget)
-        for key, widget in getattr(self, "_gear_widgets", {}).items():
-            points[f"gear:{key}"] = mid(widget)
-        for key, widget in getattr(self, "_rate_widgets", {}).items():
-            points[f"rate:{key}"] = mid(widget)
-        for key, widget in getattr(self, "_guard_widgets", {}).items():
-            points[f"guard:{key}"] = mid(widget)
-        scale = getattr(self, "_angle_scale", None)
-        if scale is not None:
-            points["angle"] = (
-                scale.winfo_rootx(),
-                scale.winfo_rooty() + scale.winfo_height() // 2,
-                scale.winfo_width(),
-            )
-        self._points = points
-
-    def _pump(self) -> None:
-        if self._root is None:
-            return
+    def _pump(self):
+        root = self._root
         try:
             while True:
                 cmd = self._queue.get_nowait()
                 if cmd == "open":
-                    self._root.state("normal")
-                    self._root.deiconify()
-                    self._root.geometry(self._geometry)
-                    self._root.lift()
-                    self._root.focus_force()
-                    self._root.attributes("-topmost", True)
-                    self._root.after(1200, self._untop)
-                    self._refresh_status()
+                    if self.frame is None:
+                        self._build(root)
+                    else:
+                        self._refresh_status()
+                    root.deiconify()
+                    root.lift()
+                    root.focus_force()
                 elif cmd == "close":
                     self._hide()
-                elif cmd == "points":
-                    self._collect_points()
+                elif cmd == "preview":
+                    self.preview.sync(root)
+                    if self.frame is not None:
+                        self._refresh_status()
         except queue.Empty:
             pass
-        self._root.after(120, self._pump)
+        except Exception:
+            log.exception("设置窗口操作失败")
+            self._hide()
+        finally:
+            root.after(150, self._pump)

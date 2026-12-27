@@ -7,9 +7,11 @@ import os
 from typing import Callable
 
 import pystray
-from PIL import Image, ImageDraw
+from .icon import draw
+from .visual import system_theme
 
 from .controller import PresenceController, State
+from .settings import GEARS, RATES
 
 log = logging.getLogger(__name__)
 
@@ -21,17 +23,6 @@ _COLORS = {
     State.DISARMED: (231, 76, 60),
     State.STARTING: (52, 152, 219),
 }
-
-
-def _make_image(color: tuple[int, int, int], paused: bool) -> Image.Image:
-    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((4, 4, 60, 60), fill=(28, 30, 34, 255))
-    draw.ellipse((14, 14, 50, 50), fill=color + (255,))
-    if paused:
-        draw.rectangle((24, 18, 30, 46), fill=(255, 255, 255, 255))
-        draw.rectangle((34, 18, 40, 46), fill=(255, 255, 255, 255))
-    return image
 
 
 class Tray:
@@ -52,9 +43,12 @@ class Tray:
         self.settings = settings
         self.persist = persist
         self.preview = preview
+        self.theme = controller.cfg.get("app", {}).get("theme") or system_theme()
+        if settings:
+            settings.on_theme = self._set_theme
         self.icon = pystray.Icon(
             "presence_screen",
-            _make_image((52, 152, 219), False),
+            draw(self.theme == "dark", 64, (52, 152, 219)),
             "人走屏灭｜启动中",
             menu=self._menu(),
         )
@@ -68,51 +62,43 @@ class Tray:
                 checked=self._make_gear_check(seconds),
                 radio=True,
             )
-            for label, seconds in (
-                ("10 秒", 10.0),
-                ("30 秒", 30.0),
-                ("1 分钟", 60.0),
-                ("5 分钟", 300.0),
-            )
+            for label, seconds in GEARS
         )
         rates = tuple(
             pystray.MenuItem(
-                label,
+                f"{label} 次/秒",
                 self._make_rate_setter(seconds),
                 checked=self._make_rate_check(seconds),
                 radio=True,
             )
-            for label, seconds in (
-                ("4 次/秒", 0.25),
-                ("2 次/秒", 0.5),
-                ("1 次/秒", 1.0),
-            )
+            for label, seconds in RATES
         )
         items = [
             pystray.MenuItem(self._status_text, None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "无人时：关闭屏幕",
+                "关闭屏幕",
                 lambda: self._set_action("off"),
                 checked=lambda item: self.controller.action == "off",
                 radio=True,
             ),
             pystray.MenuItem(
-                "无人时：模糊屏幕",
+                "模糊屏幕",
                 lambda: self._set_action("blur"),
                 checked=lambda item: self.controller.action == "blur",
                 radio=True,
             ),
             pystray.MenuItem(
-                "按距离模糊",
+                "距离模糊",
                 lambda: self._set_action("distance"),
                 checked=lambda item: self.controller.action == "distance",
                 radio=True,
             ),
-            pystray.MenuItem("判定时间", pystray.Menu(*gears)),
-            pystray.MenuItem("刷新频率", pystray.Menu(*rates)),
+            pystray.MenuItem("离开倒计时", pystray.Menu(*gears),
+                             enabled=lambda item: self.controller.action != "distance"),
+            pystray.MenuItem("检测频率", pystray.Menu(*rates)),
             pystray.MenuItem(
-                "有人时自动恢复屏幕",
+                "人脸自动恢复",
                 self._toggle_auto_restore,
                 checked=lambda item: self.controller.auto_restore,
             ),
@@ -143,10 +129,10 @@ class Tray:
         return pystray.Menu(*items)
 
     def _make_gear_check(self, seconds: float):
-        return lambda item: abs(self.controller.absence_seconds - seconds) < 0.5
+        return lambda item: abs(self.controller.absence_seconds - seconds) < 0.0001
 
     def _make_rate_check(self, seconds: float):
-        return lambda item: abs(self.controller.interval - seconds) < 0.02
+        return lambda item: abs(self.controller.interval - seconds) < 0.0001
 
     def _make_rate_setter(self, seconds: float):
         def _set() -> None:
@@ -185,8 +171,8 @@ class Tray:
                 log.warning("保存配置失败", exc_info=True)
 
     def _status_text(self, _item: object = None) -> str:
-        mode = {"off": "关屏", "distance": "按距离模糊"}.get(self.controller.action, "模糊")
-        return f"状态：{self.controller.status_text()}｜无人时{mode}"
+        mode = {"off": "关闭屏幕", "distance": "距离模糊"}.get(self.controller.action, "模糊屏幕")
+        return f"{mode} · {self.controller.status_text()}"
 
     def _force_cover(self) -> None:
         if self.dry_run:
@@ -206,13 +192,15 @@ class Tray:
         self.icon.stop()
 
     # -- lifecycle ---------------------------------------------------------
+    def _set_theme(self, theme):
+        self.theme = theme
+        self.update(self.controller.state, self.controller.detail)
+
     def update(self, state: State, detail: str) -> None:
         color = _COLORS.get(state, (52, 152, 219))
         paused = self.controller.paused
-        if paused:
-            color = (155, 89, 182)
         try:
-            self.icon.icon = _make_image(color, paused)
+            self.icon.icon = draw(self.theme == "dark", 64, color, paused)
             self.icon.title = f"人走屏灭｜{self.controller.status_text()}"
             self.icon.menu = self._menu()
             self.icon.update_menu()

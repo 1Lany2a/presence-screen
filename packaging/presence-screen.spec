@@ -48,6 +48,7 @@ def tcl_tk_datas():
 
 
 datas = tcl_tk_datas()
+datas.append((str(PROJECT / "src" / "presence_screen" / "tokens.json"), "presence_screen"))
 print("tcl/tk data:", datas)
 
 a = Analysis(

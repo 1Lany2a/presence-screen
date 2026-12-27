@@ -39,41 +39,43 @@ def _needed(cfg: dict) -> tuple[list[models_mod.Model], list[models_mod.Model]]:
 
 
 class _ProgressWindow:
-    """Minimal Tk window with a bar and a cancel button."""
+    """First-use model download, shown before the tray process starts."""
 
-    def __init__(self, title: str) -> None:
+    def __init__(self, title: str, theme=None) -> None:
         import tkinter as tk
-        from tkinter import ttk
+        from .visual import Button, Surface, Theme
 
         self.cancelled = threading.Event()
         self.root = tk.Tk()
+        self.root.withdraw()
         self.root.title(title)
-        self.root.resizable(False, False)
-        self.root.attributes("-topmost", True)
-        self.label = tk.StringVar(value="准备下载…")
-        ttk.Label(
-            self.root, textvariable=self.label, font=("Microsoft YaHei UI", 10)
-        ).pack(padx=18, pady=(16, 8), anchor="w")
-        self.bar = ttk.Progressbar(self.root, length=380, mode="determinate")
-        self.bar.pack(padx=18, pady=(0, 10))
-        ttk.Button(self.root, text="取消", command=self._cancel).pack(
-            padx=18, pady=(0, 14), anchor="e"
-        )
+        self.ui = Theme(self.root, 504, 224, theme)
+        panel = self.panel = Surface(self.root, self.ui, 16, 16, 472, 192, "page")
+        panel.panel()
+        panel.label(18, 24, "准备本地人脸模型", "heading", bold=True)
+        self.amount = panel.label(454, 24, "", anchor="e")
+        self.label = panel.label(18, 76, "准备下载…", 13, width=436)
+        panel.box(18, 101, 436, 6, "well", 3)
+        self.bar = panel.rule(18, 101, 0, "signal", 6)
+        panel.label(18, 150, "下载完成后，所有检测均在本机进行", "caption", "muted")
+        self.cancel = Button(panel, 366, 134, 88, "取消", self._cancel)
         self.root.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.root.update_idletasks()
-        width, height = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
-        x = (self.root.winfo_screenwidth() - width) // 2
-        y = (self.root.winfo_screenheight() - height) // 3
-        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.deiconify()
+        self.ui.chrome(self.root)
+        self.root.lift()
 
     def _cancel(self) -> None:
         self.cancelled.set()
-        self.label.set("正在取消…")
+        self.cancel.change(enabled=False)
+        self.panel.update_text(self.label, "正在取消…")
 
     def set(self, text: str, done: int = 0, total: int = 0) -> None:
-        self.label.set(text)
-        if total > 0:
-            self.bar.configure(maximum=total, value=min(done, total))
+        if self.cancelled.is_set():
+            return
+        self.panel.update_text(self.label, text)
+        ratio = min(1, done / total) if total > 0 else 0
+        self.panel.update_text(self.amount, f"{ratio:.0%}")
+        self.panel.coords(self.bar, *map(self.ui.px, (18, 101, 18 + 436 * ratio, 107)))
 
     def close(self) -> None:
         try:
@@ -99,8 +101,9 @@ def _run_downloads(
                     if now - last_update < 0.08:
                         return
                     last_update = now
+                    name = "人脸检测模型" if m == models_mod.FACE_DETECTOR else "本人识别模型"
                     text = (
-                        f"正在下载 {m.name}（{done / 1048576:.1f} / "
+                        f"正在下载{name}（{done / 1048576:.1f} / "
                         f"{m.size / 1048576:.1f} MB）"
                         + (f"  第 {a} 次尝试" if a > 1 else "")
                     )
@@ -156,7 +159,7 @@ def ensure_models(
             log.warning("缺少 %s（已禁用自动下载）", model.name)
         return all(not fatal for _, fatal in todo)
 
-    window = _ProgressWindow("人走屏灭 · 首次运行")
+    window = _ProgressWindow("人走屏灭 · 首次运行", cfg.get("app", {}).get("theme"))
     messages: queue.Queue = queue.Queue()
     worker = threading.Thread(
         target=_run_downloads, args=(todo, models_dir, window, messages), daemon=True
@@ -178,7 +181,7 @@ def ensure_models(
                 failures.append(payload)
             elif kind == "done":
                 finished = True
-        if worker.is_alive() or not finished:
+        if not finished:
             window.root.after(80, poll)
         else:
             window.close()

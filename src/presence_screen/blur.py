@@ -431,9 +431,13 @@ class BlurOverlay:
         tw, th = box[2] - box[0], box[3] - box[1]
         x = (image.width - tw) // 2
         y = image.height - th - max(40, image.height // 14)
-        # the buffer is BGRA, so the fill is written (blue, green, red, alpha)
-        draw.text((x + 2, y + 2), text, font=font, fill=(0, 0, 0, 255))
-        draw.text((x, y), text, font=font, fill=(235, 235, 235, 255))
+        # The backing buffer uses BGRA, including for the tooltip palette.
+        pad = max(8, th // 2)
+        draw.rounded_rectangle(
+            (x-2*pad, y-pad, x+tw+2*pad, y+th+pad), radius=pad,
+            fill=(29, 26, 26, 255), outline=(66, 61, 61, 255),
+        )
+        draw.text((x-box[0], y-box[1]), text, font=font, fill=(246, 245, 245, 255))
 
     # -- window thread -----------------------------------------------------
     def _run(self) -> None:

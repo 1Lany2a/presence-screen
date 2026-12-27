@@ -262,7 +262,31 @@ def test_overlay_retry_and_inactive_camera() -> None:
     assert s.shows_level(0)
 
 
+def test_level_preview() -> None:
+    s = Scenario()
+    c = s.controller
+    s.faces.widths = []
+    s.tick()
+    assert s.shows_level(4)
+    with patch.object(time, "monotonic", return_value=s.now):
+        c.set_level_preview(True)
+    c.request_cover_test()
+    c.set_auto_restore(False)
+    for widths, level in [([], 5), ([(65, True)], 3), ([(120, True)], 1), ([], 5)]:
+        s.faces.widths = widths
+        s.tick()
+        assert c.distance_level == level and not s.overlay.visible
+        assert s.dimmer.factor == 1 and len(s.overlay.shows) == 1
+    s.now += 60
+    s.tick()
+    assert s.shows_level(4) and len(s.overlay.shows) == 2
+    c.set_level_preview(True)
+    c.set_action("blur")
+    assert not c.preview_seconds
+
+
 def main() -> int:
+    test_level_preview()
     test_distance_steps()
     test_distance_steps_are_direction_independent()
     test_owner_and_manual_recovery()

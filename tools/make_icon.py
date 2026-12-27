@@ -4,26 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "assets" / "app.ico"
-SIZE = 256
-
-
-def draw() -> Image.Image:
-    img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle((16, 16, 240, 240), radius=48, fill=(28, 30, 34, 255))
-    # monitor body
-    d.rounded_rectangle((44, 58, 212, 166), radius=12, outline=(226, 232, 240, 255), width=10)
-    # stand
-    d.rectangle((116, 166, 140, 190), fill=(226, 232, 240, 255))
-    d.rounded_rectangle((88, 192, 168, 204), radius=6, fill=(226, 232, 240, 255))
-    # "nobody here" green dot turning things off
-    d.ellipse((176, 44, 228, 96), fill=(46, 204, 113, 255))
-    d.ellipse((190, 58, 214, 82), fill=(28, 30, 34, 255))
-    return img
+sys.path.insert(0, str(ROOT / "src"))
+from presence_screen.icon import draw  # noqa: E402
 
 
 def main() -> int:

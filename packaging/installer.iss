@@ -11,7 +11,7 @@
 
 #define AppName "人走屏灭"
 #define AppNameEn "Presence Screen"
-#define AppVersion "1.0.1"
+#define AppVersion "1.1.0"
 #define AppPublisher "1Lany2a"
 #define AppUrl "https://github.com/1Lany2a/presence-screen"
 #define AppExe "PresenceScreen.exe"

@@ -235,7 +235,8 @@ class WatchHud:
 
     def _render(self, text: str) -> np.ndarray:
         font = self._font()
-        pad_x, pad_y = 26, 16
+        pad_x, pad_y = 20, 14
+        marker = self.font_px
         if font is None:  # pragma: no cover - Windows always has a font
             width = pad_x * 2 + len(text) * self.font_px // 2
             height = pad_y * 2 + self.font_px + 8
@@ -246,15 +247,18 @@ class WatchHud:
             width = tw + pad_x * 2
             height = th + pad_y * 2
 
+        width += marker + 12
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
         draw.rounded_rectangle(
-            [(0, 0), (width - 1, height - 1)], radius=16, fill=(24, 26, 32, 232)
+            [(0, 0), (width - 1, height - 1)], radius=10, fill="#1a1a1d", outline="#3d3d42"
         )
-        # a red left accent bar = "attention", without a whole red panel
-        draw.rounded_rectangle([(0, 0), (7, height - 1)], radius=4, fill=(226, 74, 74, 255))
+        x, y = pad_x + marker // 2, height // 2
+        draw.ellipse((pad_x, y-marker//2, pad_x+marker, y+marker//2), outline="#f2bb53", width=2)
+        draw.line((x, y-marker//4, x, y+1), fill="#f2bb53", width=3)
+        draw.ellipse((x-1, y+4, x+1, y+6), fill="#f2bb53")
         if font is not None:
-            draw.text((pad_x, pad_y - 2), text, font=font, fill=(248, 248, 248, 255))
+            draw.text((pad_x+marker+12, pad_y-box[1]), text, font=font, fill="#f5f5f6")
 
         rgba = np.asarray(image)
         bgra = np.empty_like(rgba)
