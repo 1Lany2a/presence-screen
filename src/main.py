@@ -127,6 +127,7 @@ def build(cfg: dict, args: argparse.Namespace):
     recognizer = None
     owner = None
     if mode == "face" and not args.preview:
+        from presence_screen import models
         from presence_screen.recognizer import FaceRecognizer, OwnerStore
 
         owner = OwnerStore(RUNTIME_DIR / "owner.json")
@@ -134,7 +135,12 @@ def build(cfg: dict, args: argparse.Namespace):
         rel = str(rec_cfg.get("model", "") or "")
         if rel:
             model = (DATA_DIR / rel).resolve()
-            if model.is_file():
+            standard = models.FACE_RECOGNISER
+            if model == (models.MODELS_DIR / standard.name).resolve() and models.missing(
+                models.MODELS_DIR, [standard]
+            ):
+                log.warning("本人识别模型缺失或校验失败，本次不加载")
+            elif model.is_file():
                 try:
                     recognizer = FaceRecognizer(model, float(rec_cfg.get("threshold", 0.363)))
                 except Exception:  # noqa: BLE001 - manual recovery remains available

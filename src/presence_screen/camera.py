@@ -41,14 +41,14 @@ class CameraCapture(threading.Thread):
         self._lock = threading.Lock()
         self._frame = None
         self._frame_ts = 0.0
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self.open_error: str | None = None
         self.fail_streak = 0
         self._opened_once = False
 
     # -- lifecycle ---------------------------------------------------------
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def close(self) -> None:
         self.stop()
@@ -117,13 +117,13 @@ class CameraCapture(threading.Thread):
         return True
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             with self._lock:
                 cap = self._cap
             if cap is None:
                 if not self._open():
                     log.warning("%s；%.0f 秒后重试", self.open_error, self.reopen_delay)
-                    self._stop.wait(self.reopen_delay)
+                    self._stop_event.wait(self.reopen_delay)
                     continue
                 with self._lock:
                     cap = self._cap
@@ -138,9 +138,9 @@ class CameraCapture(threading.Thread):
                             self._cap.release()
                         self._cap = None
                     self.fail_streak = 0
-                    self._stop.wait(self.reopen_delay)
+                    self._stop_event.wait(self.reopen_delay)
                 else:
-                    self._stop.wait(0.2)
+                    self._stop_event.wait(0.2)
                 continue
 
             self.fail_streak = 0
@@ -149,6 +149,6 @@ class CameraCapture(threading.Thread):
                 self._frame_ts = time.monotonic()
 
             # Keep ~5 fps regardless of what the driver delivers, to stay cheap.
-            self._stop.wait(1.0 / max(self.fps, 1))
+            self._stop_event.wait(1.0 / max(self.fps, 1))
 
         self.close()

@@ -22,6 +22,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from .storage import write_json
+
 log = logging.getLogger(__name__)
 
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -92,47 +94,71 @@ class Brightness:
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> bool:
         """Restore a previous crashed state, then capture the current ramp."""
-        if self.state_path is not None and self.state_path.exists():
+        self.available = False
+        if self.state_path is not None:
             try:
                 saved = json.loads(self.state_path.read_text(encoding="utf-8"))
-                ramp = saved.get("ramp")
-                if isinstance(ramp, list) and len(ramp) == 768:
-                    write_ramp([int(v) for v in ramp])
-                    log.info("已恢复上次异常退出前的屏幕亮度")
-            except (OSError, ValueError, TypeError):
-                log.warning("读取遗留亮度备份失败", exc_info=True)
+                ramp = saved["ramp"]
+                if (not isinstance(ramp, list) or len(ramp) != 768 or
+                        not all(type(v) is int and 0 <= v <= 65535 for v in ramp)):
+                    raise ValueError("invalid gamma ramp")
+                if not write_ramp(ramp):
+                    log.error("恢复屏幕亮度失败，保留原始备份，本次禁用亮度调节")
+                    return False
+                log.info("已恢复上次异常退出前的屏幕亮度")
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                log.warning("无法读取原始亮度备份，保留文件并禁用亮度调节")
+                return False
         self._orig = read_ramp()
         if self._orig is None:
             log.info("显示器不支持 gamma 调节，亮度渐变不可用")
             return False
-        self.available = True
-        self._write_backup()
-        return True
-
-    def stop(self) -> None:
-        """Restore the original ramp and drop the crash marker."""
-        self.set(1.0)
         if self.state_path is not None:
             try:
-                self.state_path.unlink()
+                write_json(self.state_path, {"ramp": self._orig})
             except OSError:
-                pass
+                log.error("无法备份原始亮度，本次禁用亮度调节")
+                return False
+        self._factor = 1.0
+        self.available = True
+        return True
+
+    def stop(self) -> bool:
+        """Keep the original ramp until the driver accepts the restore."""
+        if not self.set(1.0):
+            log.error("退出时亮度恢复失败，保留备份供下次启动重试")
+            return False
+        self.available = False
+        if self.state_path is not None:
+            try:
+                self.state_path.unlink(missing_ok=True)
+            except OSError:
+                log.warning("原始亮度已恢复，但无法清理备份")
+        return True
 
     # -- public ------------------------------------------------------------
     @property
     def factor(self) -> float:
         return self._factor
 
-    def set(self, factor: float) -> None:
+    def set(self, factor: float) -> bool:
         """Apply a brightness factor immediately (1.0 = untouched)."""
         with self._lock:
             self._anim += 1
-            self._apply_factor(factor)
+            return self._apply_factor(factor)
 
-    def _apply_factor(self, factor: float) -> None:
-        self._factor = max(MIN_FACTOR, min(1.0, float(factor)))
-        if self._orig is not None:
-            write_ramp([min(65535, int(v * self._factor)) for v in self._orig])
+    def _apply_factor(self, factor: float) -> bool:
+        if not self.available or self._orig is None:
+            return False
+        factor = max(MIN_FACTOR, min(1.0, float(factor)))
+        if not write_ramp([int(v * factor) for v in self._orig]):
+            if factor == 1.0:
+                log.error("显示驱动拒绝恢复原始亮度")
+            return False
+        self._factor = factor
+        return True
 
     def fade_to(self, target: float, milliseconds: int) -> None:
         """Animate towards ``target``; a newer fade cancels the running one."""
@@ -163,14 +189,3 @@ class Brightness:
             if t >= 1.0:
                 return
             time.sleep(0.018)
-
-    def _write_backup(self) -> None:
-        if self.state_path is None or self._orig is None:
-            return
-        try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(
-                json.dumps({"ramp": self._orig}), encoding="utf-8"
-            )
-        except OSError:
-            log.debug("无法写入亮度备份", exc_info=True)

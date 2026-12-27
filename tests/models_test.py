@@ -58,7 +58,7 @@ def main() -> int:
               f"{'ok' if len(todo) == 2 else 'FAIL'}")
         ok &= len(todo) == 2
 
-        # 2. a file of the right size counts as present (no re-hash on startup)
+        # 2. a file with the correct size and digest counts as present
         (tmpdir / good.name).write_bytes(PAYLOAD)
         todo = models.missing(tmpdir, [good, bad])
         print(f"right size     : missing={[m.name for m in todo]} -> "
@@ -109,7 +109,7 @@ def main() -> int:
             except models.DownloadError:
                 print(f"cancel         : stopped -> "
                       f"{'ok' if not (tmpdir / 'cancel.onnx').exists() else 'FAIL'}")
-                ok &= not (tmpdir / "cancel.onnx").exists()
+                ok &= not (tmpdir / "cancel.onnx").exists() and not list(tmpdir.glob("*.part"))
     finally:
         server.shutdown()
         server.server_close()
