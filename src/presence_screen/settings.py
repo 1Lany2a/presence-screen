@@ -398,10 +398,8 @@ class SettingsWindow:
         if messagebox.askyesno("删除人脸数据", "删除本机保存的人脸特征？\n"
                                "删除后，任何符合检测条件的人脸都可以触发自动恢复。",
                                parent=self._root, default="no"):
-            try:
-                self.controller.forget_owner()
-            except OSError:
-                messagebox.showerror("删除失败", "无法删除人脸数据，请检查文件权限。", parent=self._root)
+            if not self.controller.forget_owner():
+                messagebox.showerror("删除失败", self.controller.enroll_result, parent=self._root)
             self._refresh_status()
 
     def _toggle_level_preview(self):
@@ -417,6 +415,8 @@ class SettingsWindow:
         self._preview_level.change(text=f"结束 · {seconds} 秒" if seconds else "预览档位",
                                    enabled=bool(seconds or (ready and available and c.camera_ok and not c.paused)))
         hint = f"已标定 · 基准 {d.baseline_m:g} 米" if ready else "坐在常用位置，正对摄像头进行标定"
+        if d and d.error:
+            hint = d.error
         if not available:
             hint = "请先启用人脸检测"
         self._body.update_text(self._calibration_hint, self._calibration_result or hint,
@@ -433,17 +433,20 @@ class SettingsWindow:
         c = self.controller
         owner = c.owner
         enrolled = bool(owner and owner.enrolled)
+        unreadable = getattr(owner, "load_error", False)
         available = owner is not None and c.recognizer is not None
         self._multi.change(active=c.multi_notice)
         self._restore.change(active=c.auto_restore)
         self._owner_switch.change(enabled=enrolled and c.auto_restore,
                                   active=enrolled and c.require_owner and c.auto_restore)
-        self._forget.change(enabled=enrolled and not c.enrolling)
+        self._forget.change(enabled=(enrolled or unreadable) and not c.enrolling)
         self._enroll.change(enabled=c.enrolling or (available and c.camera_ok),
                             text="取消录入" if c.enrolling else "重新录入" if enrolled else "录入我的脸")
         note = "只在本机保存人脸特征，不保存照片"
         if not c.auto_restore:
             note = "人脸自动恢复已关闭"
+        elif unreadable:
+            note = "特征不可读，请重新录入或删除"
         elif not enrolled:
             note = "未录入，任何合格人脸均可自动恢复"
         elif not available and c.require_owner:

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import urllib.error
+from functools import lru_cache
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,17 +70,24 @@ class DownloadError(RuntimeError):
 
 
 def missing(models_dir: Path, wanted=DEFAULT_MODELS) -> list[Model]:
-    """Models that are not on disk yet (size is a quick, cheap pre-check)."""
+    """Return missing or corrupt models, including same-size corruption."""
     out: list[Model] = []
     for model in wanted:
         path = models_dir / model.name
         try:
-            if path.stat().st_size == model.size:
+            stat = path.stat()
+            if stat.st_size == model.size and _verified(path, model, stat.st_mtime_ns, stat.st_ino):
                 continue
         except OSError:
             pass
         out.append(model)
     return out
+
+
+@lru_cache(maxsize=4)
+def _verified(path: Path, model: Model, mtime_ns: int, inode: int) -> bool:
+    """Reuse the startup check when constructing the recognizer in this process."""
+    return sha256_of(path) == model.sha256
 
 
 def sha256_of(path: Path) -> str:
@@ -112,6 +119,8 @@ def download(
     )
     done = 0
     try:
+        if cancelled and cancelled():
+            raise DownloadError("已取消")
         with urllib.request.urlopen(request, timeout=30) as response, part.open("wb") as out:
             total = int(response.headers.get("Content-Length") or model.size)
             while True:
@@ -120,24 +129,26 @@ def download(
                 block = response.read(1 << 16)
                 if not block:
                     break
+                if done + len(block) > model.size:
+                    raise DownloadError(f"{model.name}: 超出模型大小")
                 out.write(block)
                 done += len(block)
                 if progress is not None:
                     progress(done, total)
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        part.unlink(missing_ok=True)
+        if done != model.size:
+            raise DownloadError(f"{model.name}: 大小不符（拿到 {done} 字节，应为 {model.size}）")
+        if sha256_of(part) != model.sha256:
+            raise DownloadError(f"{model.name}: 校验和不符")
+        if cancelled and cancelled():
+            raise DownloadError("已取消")
+        part.replace(target)
+    except (OSError, ValueError) as exc:
         raise DownloadError(f"{model.name}: {exc}") from exc
-
-    if done != model.size:
-        part.unlink(missing_ok=True)
-        raise DownloadError(
-            f"{model.name}: 大小不符（拿到 {done} 字节，应为 {model.size}）"
-        )
-    digest = sha256_of(part)
-    if digest != model.sha256:
-        part.unlink(missing_ok=True)
-        raise DownloadError(f"{model.name}: 校验和不符（{digest[:12]}…），已丢弃")
-    part.replace(target)
+    finally:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            log.warning("无法清理模型临时文件 %s", part.name)
     log.info("模型已就绪: %s", target)
     return target
 

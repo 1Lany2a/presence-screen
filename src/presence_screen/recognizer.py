@@ -18,6 +18,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .storage import write_json
+
 log = logging.getLogger(__name__)
 
 # Official SFace cosine threshold for "same person".
@@ -37,46 +39,54 @@ class OwnerStore:
     def enrolled(self) -> bool:
         return self.feature is not None
 
+    @staticmethod
+    def _validated(values) -> np.ndarray:
+        feature = np.asarray(values)
+        if feature.shape != (128,) or feature.dtype.kind not in "fiu":
+            raise ValueError("invalid face vector")
+        feature = feature.astype(np.float32)
+        if not np.isfinite(feature).all() or not feature.any():
+            raise ValueError("invalid face vector")
+        return feature
+
     def load(self) -> None:
+        self.load_error = False
+        self.created = ""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            feature = np.asarray(raw["feature"], dtype=np.float32).reshape(-1)
-            if feature.size < 16:
-                raise ValueError("feature too short")
-            self.feature = feature
+            self.feature = self._validated(raw["feature"])
             self.created = str(raw.get("created", ""))
-            log.info("已加载本人人脸特征（%d 维）", feature.size)
+            log.info("已加载本人人脸特征（%d 维）", self.feature.size)
         except FileNotFoundError:
             self.feature = None
-        except (OSError, ValueError, TypeError, KeyError):
-            log.warning("本人人脸特征文件损坏，忽略: %s", self.path)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            log.warning("无法读取本人人脸特征，请重新录入")
+            self.load_error = True
             self.feature = None
 
     def save(self, feature: np.ndarray) -> bool:
-        data = {
-            "version": 1,
-            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "feature": [round(float(v), 6) for v in np.asarray(feature).reshape(-1)],
-        }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        except OSError:
-            log.warning("无法保存人脸特征: %s", self.path, exc_info=True)
+            vector = self._validated(feature)
+            created = time.strftime("%Y-%m-%d %H:%M:%S")
+            write_json(self.path, {"version": 1, "created": created, "feature": vector.tolist()})
+        except (OSError, ValueError, TypeError, OverflowError):
+            log.warning("人脸特征无效或保存失败")
             return False
-        self.feature = np.asarray(feature, dtype=np.float32).reshape(-1)
-        self.created = data["created"]
+        self.feature = vector
+        self.load_error = False
+        self.created = created
         return True
 
-    def clear(self) -> None:
+    def clear(self) -> bool:
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("无法删除人脸特征文件，保留原有录入状态")
+            return False
         self.feature = None
         self.created = ""
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        self.load_error = False
+        return True
 
 
 class FaceRecognizer:

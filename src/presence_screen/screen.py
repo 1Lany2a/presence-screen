@@ -250,7 +250,7 @@ class DisplayWatcher(threading.Thread):
         self._notify_handle: int | None = None
         self._wndproc = _WNDPROC(self._handle_message)
         self._ready = threading.Event()
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     # -- public ------------------------------------------------------------
     @property
@@ -263,7 +263,7 @@ class DisplayWatcher(threading.Thread):
         return self.available
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
         if self._hwnd:
             _user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
         if self.is_alive():

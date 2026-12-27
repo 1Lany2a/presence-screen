@@ -139,7 +139,7 @@ class PresenceController(threading.Thread):
         self._enroll_feats: list[np.ndarray] = []
         self.enroll_result = ""
 
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._paused_until = 0.0
         self._paused_forever = False
@@ -177,7 +177,7 @@ class PresenceController(threading.Thread):
 
     # -- controls ----------------------------------------------------------
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def pause(self, seconds: float | None) -> None:
         self.set_level_preview(False)
@@ -406,12 +406,12 @@ class PresenceController(threading.Thread):
             "（干跑模式）" if self.dry_run else "",
         )
         try:
-            while not self._stop.is_set():
+            while not self._stop_event.is_set():
                 try:
                     self._tick()
                 except Exception:  # keep the loop alive no matter what
                     log.exception("检测循环异常")
-                self._stop.wait(max(0.02, min(0.2, self.interval / 2.0)))
+                self._stop_event.wait(max(0.02, min(0.2, self.interval / 2.0)))
         finally:
             self._reset_cover()
 
@@ -421,6 +421,8 @@ class PresenceController(threading.Thread):
         now_w = time.time()
         self._apply_action_change()
         self._sync_level_preview()
+        if self.enrolling and now_m >= self._enroll_until:
+            self._finish_enroll()
 
         if (now_w - self._last_wall) - (now_m - self._last_mono) > 10:
             log.info("检测到系统从休眠恢复，重置状态")
@@ -619,7 +621,7 @@ class PresenceController(threading.Thread):
             if self.state is State.ABSENT and self.detail != "冷却中，稍后重试":
                 self._set_state(State.ABSENT, "冷却中，稍后重试")
             return
-        if self.action == self._active_action and not self._stop.is_set():
+        if self.action == self._active_action and not self._stop_event.is_set():
             self._activate_cover()
 
     # -- distance-driven blur ----------------------------------------------
@@ -747,12 +749,14 @@ class PresenceController(threading.Thread):
                 f"已记住：脸宽 {px:.0f}px = {self.distance.baseline_m:.1f} 米"
             )
         else:
-            self.distance_note = "标定失败"
+            self.distance_note = self.distance.error or "标定失败"
         return ok
 
     # -- people / identity -------------------------------------------------
     def _owner_required(self) -> bool:
-        return self.require_owner and self.owner is not None and self.owner.enrolled
+        return self.require_owner and self.owner is not None and (
+            self.owner.enrolled or getattr(self.owner, "load_error", False)
+        )
 
     def _owner_ok(self) -> bool:
         """May this face wake the screen?
@@ -783,7 +787,7 @@ class PresenceController(threading.Thread):
     def _match_owner_faces(
         self, frame: np.ndarray, faces: list[FaceInfo], now_m: float
     ) -> list[FaceInfo]:
-        if self.recognizer is None or not faces:
+        if self.recognizer is None or not faces or getattr(self.owner, "load_error", False):
             self._identify_at = 0.0
             self.stranger_count = 0
             return []
@@ -859,17 +863,16 @@ class PresenceController(threading.Thread):
         self._enroll_feats = []
         self.enroll_result = note
 
-    def forget_owner(self) -> None:
-        if self.owner is not None:
-            self.owner.clear()
+    def forget_owner(self) -> bool:
+        if self.owner is None or not self.owner.clear():
+            self.enroll_result = "删除失败，请检查文件占用或权限后重试"
+            return False
         self.owner_seen = False
         self.enroll_result = "已删除本人人脸"
         log.info("已删除本人人脸特征")
+        return True
 
     def _collect_enroll(self, frame, now_m: float) -> None:  # noqa: ANN001
-        if now_m > self._enroll_until:
-            self._finish_enroll()
-            return
         faces = [f for f in getattr(self.detector, "last_faces", []) if f.frontal]
         if not faces:
             return
@@ -937,7 +940,7 @@ class PresenceController(threading.Thread):
                 self.state not in (State.CONCEALING, State.HIDDEN)
                 and not self._distance_covering
                 and self._panel_reveal_at is None
-                and not self._stop.is_set()
+                and not self._stop_event.is_set()
             ):
                 self._activate_cover()
                 if self.state in (State.CONCEALING, State.HIDDEN):
@@ -1023,7 +1026,7 @@ class PresenceController(threading.Thread):
         self._set_state(State.CONCEALING, "准备关屏")
 
     def _send_off(self) -> None:
-        if self._stop.is_set():
+        if self._stop_event.is_set():
             return
         self._off_send_at = None
         if not screen.monitor_off():
