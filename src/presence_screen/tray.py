@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .i18n import tr
+
 import logging
 import os
 from typing import Callable
@@ -49,7 +51,7 @@ class Tray:
         self.icon = pystray.Icon(
             "presence_screen",
             draw(self.theme == "dark", 64, (52, 152, 219)),
-            "人走屏灭｜启动中",
+            tr("人走屏灭｜启动中"),
             menu=self._menu(),
         )
 
@@ -57,7 +59,7 @@ class Tray:
     def _menu(self) -> pystray.Menu:
         gears = tuple(
             pystray.MenuItem(
-                label,
+                tr(label),
                 self._make_gear_setter(seconds),
                 checked=self._make_gear_check(seconds),
                 radio=True,
@@ -66,7 +68,7 @@ class Tray:
         )
         rates = tuple(
             pystray.MenuItem(
-                f"{label} 次/秒",
+                tr(f"{label} 次/秒"),
                 self._make_rate_setter(seconds),
                 checked=self._make_rate_check(seconds),
                 radio=True,
@@ -77,53 +79,54 @@ class Tray:
             pystray.MenuItem(self._status_text, None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "关闭屏幕",
+                tr("关闭屏幕"),
                 lambda: self._set_action("off"),
                 checked=lambda item: self.controller.action == "off",
                 radio=True,
             ),
             pystray.MenuItem(
-                "模糊屏幕",
+                tr("模糊屏幕"),
                 lambda: self._set_action("blur"),
                 checked=lambda item: self.controller.action == "blur",
                 radio=True,
             ),
             pystray.MenuItem(
-                "距离模糊",
+                tr("距离模糊"),
                 lambda: self._set_action("distance"),
                 checked=lambda item: self.controller.action == "distance",
+                enabled=lambda item: self.controller.camera_ok,
                 radio=True,
             ),
-            pystray.MenuItem("离开倒计时", pystray.Menu(*gears),
+            pystray.MenuItem(tr("离开倒计时"), pystray.Menu(*gears),
                              enabled=lambda item: self.controller.action != "distance"),
-            pystray.MenuItem("检测频率", pystray.Menu(*rates)),
+            pystray.MenuItem(tr("检测频率"), pystray.Menu(*rates)),
             pystray.MenuItem(
-                "人脸自动恢复",
+                tr("人脸自动恢复"),
                 self._toggle_auto_restore,
                 checked=lambda item: self.controller.auto_restore,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("暂停 30 分钟", lambda: self.controller.pause(30 * 60)),
-            pystray.MenuItem("暂停 2 小时", lambda: self.controller.pause(2 * 3600)),
-            pystray.MenuItem("暂停到退出", lambda: self.controller.pause(None)),
-            pystray.MenuItem("恢复", lambda: self.controller.resume()),
+            pystray.MenuItem(tr("暂停 30 分钟"), lambda: self.controller.pause(30 * 60)),
+            pystray.MenuItem(tr("暂停 2 小时"), lambda: self.controller.pause(2 * 3600)),
+            pystray.MenuItem(tr("暂停到退出"), lambda: self.controller.pause(None)),
+            pystray.MenuItem(tr("恢复"), lambda: self.controller.resume()),
             pystray.Menu.SEPARATOR,
         ]
         if self.settings is not None:
-            items.append(pystray.MenuItem("打开设置…", lambda: self.settings.open(), default=True))
+            items.append(pystray.MenuItem(tr("打开设置…"), lambda: self.settings.open(), default=True))
         if self.preview is not None:
             items.append(
                 pystray.MenuItem(
-                    lambda item: "关闭预览窗口" if self.preview.is_open() else "打开预览窗口（看判定范围）",
+                    lambda item: tr("关闭预览窗口" if self.preview.is_open() else "打开预览窗口（看判定范围）"),
                     lambda: self.preview.toggle(),
                 )
             )
         items.extend(
             [
-                pystray.MenuItem("立即测试遮盖（3 秒后恢复）", self._force_cover),
-                pystray.MenuItem("打开日志文件夹", self._open_logs),
+                pystray.MenuItem(tr("立即测试遮盖（3 秒后恢复）"), self._force_cover),
+                pystray.MenuItem(tr("打开日志文件夹"), self._open_logs),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("退出", self._quit),
+                pystray.MenuItem(tr("退出"), self._quit),
             ]
         )
         return pystray.Menu(*items)
@@ -172,7 +175,7 @@ class Tray:
 
     def _status_text(self, _item: object = None) -> str:
         mode = {"off": "关闭屏幕", "distance": "距离模糊"}.get(self.controller.action, "模糊屏幕")
-        return f"{mode} · {self.controller.status_text()}"
+        return tr(f"{mode} · {self.controller.status_text()}")
 
     def _force_cover(self) -> None:
         if self.dry_run:
@@ -201,7 +204,7 @@ class Tray:
         paused = self.controller.paused
         try:
             self.icon.icon = draw(self.theme == "dark", 64, color, paused)
-            self.icon.title = f"人走屏灭｜{self.controller.status_text()}"
+            self.icon.title = tr("人走屏灭") + " · " + tr(self.controller.status_text())
             self.icon.menu = self._menu()
             self.icon.update_menu()
         except Exception:  # pragma: no cover - UI best effort

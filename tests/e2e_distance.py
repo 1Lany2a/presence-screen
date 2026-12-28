@@ -230,10 +230,15 @@ def test_overlay_retry_and_inactive_camera() -> None:
     s.tick()
     assert not s.overlay.visible, "Respect startup grace"
     s.camera.frame = None
-    s.tick(50)
-    assert not s.overlay.visible, "No frame is different from a frame without faces"
+    with patch.object(screen_mod, "last_input_idle_seconds", return_value=0.1):
+        s.tick(50)
+    assert not s.overlay.visible and s.controller.camera_warning
+    with patch.object(screen_mod, "last_input_idle_seconds", return_value=999):
+        s.tick()
+    assert s.overlay.visible
     s.camera.frame = FRAME
     s.tick(60)
+    assert not s.controller.camera_warning
     assert s.shows_level(4)
 
     s = Scenario()

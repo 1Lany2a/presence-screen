@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .i18n import tr
+
 import ctypes
 import json
 import time
@@ -212,7 +214,7 @@ class Surface(tk.Canvas):
 
     def label(self, x, y, text, size="body", color="ink", bold=False, anchor="w", width=0):
         return self.create_text(
-            self.ui.px(x), self.ui.px(y), text=text, font=self.ui.font(size, bold),
+            self.ui.px(x), self.ui.px(y), text=tr(text), font=self.ui.font(size, bold),
             anchor=anchor, fill=self.ui[color], width=self.ui.px(width),
         )
 
@@ -222,6 +224,7 @@ class Surface(tk.Canvas):
                                 font=("Segoe MDL2 Assets", -p(size)), fill=self.ui[color])
 
     def update_text(self, item, text, color="ink"):
+        text = tr(text)
         if self.itemcget(item, "text") != text or self.itemcget(item, "fill") != self.ui[color]:
             self.itemconfigure(item, text=text, fill=self.ui[color])
 

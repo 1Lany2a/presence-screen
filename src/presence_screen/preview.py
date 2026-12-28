@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .i18n import tr
+
 import logging
 import threading
 import tkinter as tk
@@ -15,7 +17,7 @@ from .controller import State
 from .visual import Button, Surface, Theme
 
 log = logging.getLogger(__name__)
-WINDOW_NAME = "人走屏灭 · 摄像头预览"
+WINDOW_NAME = tr("人走屏灭 · 摄像头预览")
 ACCEPTED = (115, 222, 89)
 REJECTED = (45, 154, 255)
 RANGE = (75, 219, 255)
@@ -188,7 +190,7 @@ class _View:
             self.last_frame = timestamp
         count = f"{c.frontal_count} 人" if valid else "—"
         panel.update_text(self.count, count)
-        status = c.status_text() if valid else (c.detail if not c.camera_ok else "等待摄像头画面")
+        status = c.status_text() if valid else (c.status_text() if not c.camera_ok else "等待摄像头画面")
         panel.update_text(self.status, status, "ink" if valid else "pending")
         note = f"键鼠空闲 {screen.last_input_idle_seconds():.0f} 秒"
         if c.owner and c.owner.enrolled and c.state is State.HIDDEN:

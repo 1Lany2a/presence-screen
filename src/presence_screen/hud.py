@@ -9,6 +9,8 @@ Cost: zero while hidden; a single ``UpdateLayeredWindow`` when the text changes.
 
 from __future__ import annotations
 
+from .i18n import tr
+
 import ctypes
 import logging
 import threading
@@ -189,6 +191,7 @@ class WatchHud:
         return self._visible
 
     def show(self, text: str) -> None:
+        text = tr(text)
         """Display ``text``; a no-op when it is already showing the same text."""
         text = (text or "").strip()
         if not text:

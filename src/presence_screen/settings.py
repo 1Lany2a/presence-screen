@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .i18n import tr, ENGLISH
+
 import logging
 import queue
 import threading
@@ -168,7 +170,7 @@ class SettingsWindow:
         try:
             root = tk.Tk()
             root.withdraw()
-            root.title("人走屏灭 · 设置")
+            root.title(tr("人走屏灭 · 设置"))
             self._root = root
             if self.preview:
                 self.preview.dispatch = self._queue.put
@@ -197,10 +199,11 @@ class SettingsWindow:
         ui = self.ui
         frame = self.frame = Surface(root, ui, 0, 0, WIDTH, HEIGHT, "page")
         frame.photo(17, 15, app_icon(ui.name == "dark", ui.px(44)))
-        frame.label(70, 36, "人走屏灭", 21, bold=True)
-        frame.rule(173, 27, 1, height=20)
-        self._dot = frame.create_oval(*map(ui.px, (193, 33, 201, 41)), outline="")
-        self._status = frame.label(211, 36, "", 13, width=388)
+        frame.label(70, 36, "人走屏灭", 16 if ENGLISH else 21, bold=True)
+        shift = 62 if ENGLISH else 0
+        frame.rule(173 + shift, 27, 1, height=20)
+        self._dot = frame.create_oval(*map(ui.px, (193 + shift, 33, 201 + shift, 41)), outline="")
+        self._status = frame.label(211 + shift, 36, "", 13, width=388 - shift)
         self._preview_btn = Button(frame, 722, 20, 120, "摄像头预览", self._toggle_preview,
                                    icon="camera", bg="page", h=34)
         Button(frame, 614, 20, 100, "打开日志", self._open_logs, icon="folder", bg="page", h=34)
@@ -395,11 +398,11 @@ class SettingsWindow:
         self._refresh_status()
 
     def _forget_owner(self):
-        if messagebox.askyesno("删除人脸数据", "删除本机保存的人脸特征？\n"
-                               "删除后，任何符合检测条件的人脸都可以触发自动恢复。",
+        if messagebox.askyesno(tr("删除人脸数据"), tr("删除本机保存的人脸特征？\n"
+                               "删除后，任何符合检测条件的人脸都可以触发自动恢复。"),
                                parent=self._root, default="no"):
             if not self.controller.forget_owner():
-                messagebox.showerror("删除失败", self.controller.enroll_result, parent=self._root)
+                messagebox.showerror(tr("删除失败"), tr(self.controller.enroll_result), parent=self._root)
             self._refresh_status()
 
     def _toggle_level_preview(self):
@@ -469,7 +472,7 @@ class SettingsWindow:
         paused, camera_ok = c.paused, c.camera_ok
         status = c.status_text()
         if not camera_ok and not paused:
-            status = c.detail or "摄像头不可用"
+            status = c.camera_warning or c.detail or "摄像头不可用"
         attention = paused or not camera_ok or c.preview_seconds or (c.action == "distance" and
                                                 (not c.distance or not c.distance.calibrated))
         color = "pending" if attention else "ink"
@@ -483,6 +486,9 @@ class SettingsWindow:
                                "pending" if self._save_error else "muted")
         self.frame.itemconfigure(self._feedback_icon, state="hidden" if self._save_error else "normal")
         for i, (key, button) in enumerate(self._modes.items()):
+            if key == "distance":
+                hint = "过暗，暂不可用" if "暗" in status else "相机异常，暂不可用"
+                button.change(enabled=camera_ok, caption=ACTIONS[i][2] if camera_ok else hint)
             button.change(active=key == c.action)
             if button.active:
                 button.master.glide(4 + i*96, self._move_outline, 220)
@@ -506,7 +512,7 @@ class SettingsWindow:
         try:
             os.startfile(self.log_dir)
         except OSError:
-            messagebox.showerror("无法打开日志", "请检查日志目录是否存在。", parent=self._root)
+            messagebox.showerror(tr("无法打开日志"), tr("请检查日志目录是否存在。"), parent=self._root)
 
     def _toggle_preview(self):
         if self.preview:
@@ -514,7 +520,7 @@ class SettingsWindow:
             self._refresh_status()
 
     def _quit(self):
-        if messagebox.askyesno("退出人走屏灭", "退出后将停止屏幕保护。确定退出？",
+        if messagebox.askyesno(tr("退出人走屏灭"), tr("退出后将停止屏幕保护。确定退出？"),
                                parent=self._root, default="no"):
             self._hide()
             self.quit_callback()

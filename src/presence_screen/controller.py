@@ -166,6 +166,7 @@ class PresenceController(threading.Thread):
         self.distance_now: float | None = None
         self.distance_note = ""
         self._camera_ok = True
+        self.camera_warning = ""
         self._identify_at = 0.0
         self._multi_since = 0.0
         self._single_since = 0.0
@@ -212,7 +213,7 @@ class PresenceController(threading.Thread):
         return max(1, int(remaining + .999)) if remaining > 0 else 0
 
     def set_level_preview(self, enabled: bool) -> None:
-        allowed = enabled and self.action == "distance" and not self.paused
+        allowed = enabled and self.camera_ok and self.action == "distance" and not self.paused
         self._preview_until = time.monotonic() + 60 if allowed else 0.0
 
     def _sync_level_preview(self) -> None:
@@ -348,6 +349,8 @@ class PresenceController(threading.Thread):
     def status_text(self) -> str:
         if self.paused:
             return "已暂停"
+        if self.camera_warning:
+            return self.camera_warning
         if self.action == "distance":
             if self.preview_seconds:
                 return "档位预览中 · 屏幕保持清晰"
@@ -454,15 +457,13 @@ class PresenceController(threading.Thread):
                 log.warning("摄像头无画面: %s", self.camera.open_error or "读取超时")
                 self._cam_warned = True
             if waited >= self.cam_error_grace:
-                reason = self.camera.open_error or "读取超时"
-                self._degrade(f"摄像头不可用（{reason}）")
+                self._degrade("摄像头不可用")
             return
 
         if self._cam_err_since is not None:
             log.info("摄像头恢复")
             self._cam_err_since = None
             self._cam_warned = False
-            self._camera_ok = True
             self._grace_until = max(self._grace_until, now_m + self.grace_seconds)
             if self.state is State.DISARMED:
                 self._set_state(State.STARTING, "摄像头已恢复")
@@ -476,6 +477,12 @@ class PresenceController(threading.Thread):
             self._last_detect_mono = now_m
             if self._too_dark(frame, now_m):
                 return
+            if self.camera_warning:
+                self.camera_warning = ""
+                self._camera_ok = True
+                if self.hud:
+                    self.hud.hide()
+                self._notify_state()
             result = self.detector.detect(frame)
             self.present = result.present
             self.boxes = result.boxes
@@ -484,6 +491,14 @@ class PresenceController(threading.Thread):
                 self._collect_enroll(frame, now_m)
             if self._active_action == "distance":
                 if self._test_cover_until is None:
+                    if self.state is State.HIDDEN:
+                        self._distance_covering = True
+                        self._distance_recovery_pending = True
+                        self._distance_level = -1
+                        self._backlight_dim_at = None
+                        if self.backlight:
+                            self.backlight.restore()
+                        self._set_state(State.PRESENT, "按距离模糊")
                     self._apply_distance_blur(frame, now_m)
                 if now_m >= self._grace_until and self.state is State.STARTING:
                     self._set_state(State.PRESENT, "按距离模糊")
@@ -539,7 +554,7 @@ class PresenceController(threading.Thread):
             # Unambiguous: a constant frame is not a dark room, it is no camera.
             if self._dark_since is None:
                 self._dark_since = now_m
-                log.warning("摄像头画面恒定（无信号 / 已关闭），暂停判定")
+                log.warning("摄像头画面恒定（无信号 / 已关闭）")
             self._degrade("摄像头没有画面（可能已关闭）")
             return True
 
@@ -552,18 +567,44 @@ class PresenceController(threading.Thread):
 
     # -- degraded / recovery -----------------------------------------------
     def _degrade(self, reason: str) -> None:
-        """Keep any existing cover when the camera cannot provide usable images."""
+        now = time.monotonic()
         self._camera_ok = False
+        self.present = self.owner_seen = False
+        self.frontal_count = 0
+        self.boxes = []
         self._absent_since = None
-        if self.state in (State.CONCEALING, State.HIDDEN):
-            detail = f"{reason}，保持遮盖，按任意键或动鼠标恢复"
-            if detail != self.detail:
-                log.warning("%s（保持遮盖）", reason)
-                self._set_state(self.state, detail)
-        elif self.state is not State.DISARMED:
-            log.warning("%s，暂停判定（不会遮盖）", reason)
-            self._set_state(State.DISARMED, f"{reason}，暂不遮盖")
-        self._watch_people(time.monotonic())
+        self._preview_until = 0.0
+        self._sync_level_preview()
+        delay = self.input_guard or self.absence_seconds
+        action = "关屏" if self._active_action == "off" else "模糊"
+        warning = f"{reason} · 键鼠空闲 {delay:g} 秒后{action}"
+        if self.paused:
+            warning = f"{reason} · 已暂停"
+        if warning != self.camera_warning:
+            self.camera_warning = warning
+            log.warning("%s", warning)
+            self._notify_state()
+        covered = self.state in (State.CONCEALING, State.HIDDEN)
+        if not covered and self.state is not State.DISARMED:
+            self._set_state(State.DISARMED, reason)
+        self._watch_people(now)
+        if (covered or self.paused or self.enrolling or self._panel_reveal_at is not None
+                or now < max(self._hold_until, self._grace_until)
+                or now - self._last_off_mono < self.min_off_interval
+                or self._stop_event.is_set() or self.action != self._active_action):
+            return
+        if screen.last_input_idle_seconds() >= delay:
+            if self._distance_covering:
+                # Keep the existing snapshot and avoid capturing a blurred desktop.
+                step = self.distance_steps[-1]
+                if not self._apply_distance_step(float(step["radius"]), float(step["dim"]), face_lost=True):
+                    return
+                self._distance_level = -1
+                self._distance_covering = False
+                self._cover_since = now
+                self._set_state(State.HIDDEN, "屏幕已模糊")
+            else:
+                self._activate_cover()
 
     def _apply_presence(self, now_m: float, display: int | None) -> None:
         if self.paused or self._test_cover_until is not None:
@@ -812,6 +853,11 @@ class PresenceController(threading.Thread):
     def _watch_people(self, now_m: float) -> None:
         """Show a small on-screen notice while more than one face looks here."""
         if self.hud is None:
+            return
+        if self.camera_warning:
+            self._multi_since = self._single_since = 0.0
+            self._hud_shown = False
+            self.hud.show(self.camera_warning)
             return
         if not self.multi_notice or self.paused or self.state in (
             State.CONCEALING, State.HIDDEN, State.DISARMED

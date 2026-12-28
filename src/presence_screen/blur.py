@@ -15,6 +15,8 @@ layered, topmost, click-capturing window covering the whole virtual desktop:
 
 from __future__ import annotations
 
+from .i18n import tr
+
 import ctypes
 import logging
 import threading
@@ -227,7 +229,7 @@ class BlurOverlay:
         self.radius = max(4, int(radius))
         self.downscale = max(2, int(downscale))
         self.dim = float(dim)
-        self.hint = hint
+        self.hint = tr(hint)
         self.fade_in_ms = max(0, int(fade_in_ms))
         self.fade_out_ms = max(0, int(fade_out_ms))
         # what is on screen right now (radius / brightness of the snapshot)

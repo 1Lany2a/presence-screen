@@ -1,10 +1,10 @@
 # 人走屏灭 · Presence Screen
 
-[下载 Windows 安装版](https://github.com/1Lany2a/presence-screen/releases/download/v1.1.0/PresenceScreen-1.1.0-setup.exe) · [下载便携版](https://github.com/1Lany2a/presence-screen/releases/download/v1.1.0/PresenceScreen-1.1.0-portable-win64.zip) · [版本记录](https://github.com/1Lany2a/presence-screen/releases)
+[English](README.en.md) · [下载 Windows 安装版](https://github.com/1Lany2a/presence-screen/releases/download/v1.2.0/PresenceScreen-1.2.0-setup.exe) · [下载便携版](https://github.com/1Lany2a/presence-screen/releases/download/v1.2.0/PresenceScreen-1.2.0-portable-win64.zip) · [版本记录](https://github.com/1Lany2a/presence-screen/releases)
 
 起身去接水，或者坐在工位上低头看手机时，屏幕上的聊天记录、邮件和工作文档可能还在别人视线里。**人走屏灭**用电脑摄像头在本机检测正脸。看不到符合条件的正脸时，它可以关闭显示器或模糊画面。你也可以让画面随距离逐渐变模糊。
 
-适用于带摄像头的 Windows 10 / 11 x64 电脑。支持浅色和深色主题，收起窗口后在系统托盘运行。
+适用于带摄像头的 Windows 10 / 11 x64 电脑。支持浅色和深色主题，收起窗口后在系统托盘运行。启动时跟随 Windows 显示语言，中文系统使用简体中文，其他语言使用英文。更改显示语言后请从托盘退出再启动。
 
 ![亮色设置窗口，左侧切换三种保护模式，右侧设置离开时间、键鼠保护、检测频率和人脸判定范围](assets/screenshots/settings.png)
 
@@ -33,7 +33,8 @@
 - **低头后没有遮挡**。保持日常坐姿，拖动「人脸判定范围」，预览里的黄圈会同步变化。试着缩小范围，让正常坐姿的脸框中心在圈内，低头时移出圈外。
 - **刚移开视线就被遮挡**。把倒计时调到 30 秒或更长。键鼠保护默认 5 秒，最近操作过键鼠时，会等保护期结束再开始离开倒计时。
 - **刚恢复又被遮挡**。在「恢复与隐私」延长「唤醒后保护」，默认 8 秒。这项设置也适用于距离模糊。
-- **画面太暗或没有信号**。检查摄像头遮挡、系统权限和会议软件占用情况。画面不可用时程序暂停判定，已有遮挡会保留，仍可用键鼠恢复。
+- **画面太暗或没有信号**。确认异常后，屏幕顶部会提示原因和触发时间。键鼠空闲达到「键鼠保护」时长后直接关屏或模糊，不再叠加离开倒计时。若键鼠保护设为「关」，改用离开倒计时作为空闲时长。启动和唤醒宽限仍然有效。
+- **距离模糊卡片暂不可用**。摄像头无法提供有效画面时，距离模式会暂用普通模糊保护。已有遮挡会保留，按键或移动鼠标即可恢复。画面正常后自动恢复原模式。
 
 ## 标定距离，预览模糊档位
 

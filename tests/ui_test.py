@@ -222,7 +222,7 @@ def main():
         assert panel._modes["off"].active and panel._groups[0][1].buttons[10].active
         click(panel._modes["distance"])
         controller._apply_action_change()
-        assert not next(i for i in tray.icon.menu if i.text == "离开倒计时").enabled
+        assert not next(i for i in tray.icon.menu if i.text in ("离开倒计时", "Away delay")).enabled
         snapshot("calibrate")
         click(panel._calibrate)
         assert panel._calibration_result
@@ -280,8 +280,9 @@ def main():
         snapshot("scaled")
         click(panel._modes["off"])
         controller._camera_ok = False
-        controller.detail = "画面太暗 / 摄像头被遮挡，暂不遮盖"
+        controller.camera_warning = "画面太暗 / 摄像头被遮挡 · 键鼠空闲 2 秒后关屏"
         panel._refresh_status()
+        assert not panel._modes["distance"].enabled
         snapshot("camera")
         card = panel._modes["off"]
         assert card.coords(card.marker) == [0, panel.ui.px(4)]

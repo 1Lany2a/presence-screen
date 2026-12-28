@@ -11,6 +11,8 @@ progress into a queue and the Tk loop applies it.
 
 from __future__ import annotations
 
+from .i18n import tr, ENGLISH
+
 import logging
 import queue
 import threading
@@ -48,7 +50,7 @@ class _ProgressWindow:
         self.cancelled = threading.Event()
         self.root = tk.Tk()
         self.root.withdraw()
-        self.root.title(title)
+        self.root.title(tr(title))
         self.ui = Theme(self.root, 504, 224, theme)
         panel = self.panel = Surface(self.root, self.ui, 16, 16, 472, 192, "page")
         panel.panel()
@@ -107,6 +109,9 @@ def _run_downloads(
                         f"{m.size / 1048576:.1f} MB）"
                         + (f"  第 {a} 次尝试" if a > 1 else "")
                     )
+                    if ENGLISH:
+                        kind = "detector" if m == models_mod.FACE_DETECTOR else "recognizer"
+                        text = f"Downloading {kind} ({done / 1048576:.1f} / {m.size / 1048576:.1f} MB) · Try {a}"
                     messages.put(("status", (text, done, total)))
 
                 try:
@@ -193,18 +198,21 @@ def ensure_models(
         return True
 
     detail = "\n\n".join(
-        f"{model.name}\n{models_mod.manual_hint(models_dir, model)}"
+        (f"Save to {models_dir / model.name}\n{model.url}" if ENGLISH else
+         f"{model.name}\n{models_mod.manual_hint(models_dir, model)}")
         for model, _fatal, _msg in failures
     )
     if any(fatal for _model, fatal, _msg in failures):
         messagebox.showerror(
-            "模型下载失败",
+            tr("模型下载失败"),
+            "Cannot start without the detector. Retry online or download it manually:\n\n" + detail if ENGLISH else
             "没能自动下载人脸检测模型，程序无法启动。\n"
             "联网后重试，或按下面的地址手动下载：\n\n" + detail,
         )
         return False
     messagebox.showwarning(
-        "人脸识别模型没下载成功",
+        tr("人脸识别模型没下载成功"),
+        "Use keyboard or mouse to restore. Restart online to retry or download manually:\n\n" + detail if ENGLISH else
         "人脸识别暂时不可用。已启用「只认我本人」的用户可用键鼠恢复屏幕。\n"
         "联网后重启程序会自动重试，也可以手动放置文件：\n\n" + detail,
     )

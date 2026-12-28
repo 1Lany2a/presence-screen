@@ -1,4 +1,4 @@
-"""A switched-off camera sends a constant frame -- never conceal because of it.
+"""A switched-off camera sends a constant frame -- use input idle time.
 
 Measured on the target laptop: with the camera disabled every pixel is exactly
 12 with std 0.0, which used to slip past `mean >= dark_threshold` and made the
@@ -98,8 +98,9 @@ def base_cfg(action: str):
     return cfg
 
 
-def case_blank_never_conceals() -> bool:
+def case_blank_uses_idle_guard() -> bool:
     off_calls.clear()
+    screen_mod.last_input_idle_seconds = lambda: 0.1
     cam = Camera()
     cam.frame = BLANK
     c = PresenceController(base_cfg("off"), cam, Nobody())
@@ -107,6 +108,8 @@ def case_blank_never_conceals() -> bool:
     ok = wait_for(lambda: c.state is State.DISARMED, 5.0)
     time.sleep(2.0)
     ok = ok and c.state is State.DISARMED and not off_calls and not c.camera_ok
+    screen_mod.last_input_idle_seconds = lambda: 999.0
+    ok = ok and wait_for(lambda: bool(off_calls), 4.0)
     print(f"[off] blank frame      : state={c.state.name} off_calls={len(off_calls)} "
           f"camera_ok={c.camera_ok} detail={c.detail!r} -> {'ok' if ok else 'FAIL'}")
     c.stop()
@@ -115,6 +118,7 @@ def case_blank_never_conceals() -> bool:
 
 
 def case_blank_keeps_existing_cover() -> bool:
+    screen_mod.last_input_idle_seconds = lambda: 999.0
     cam, overlay = Camera(), Overlay()
     c = PresenceController(base_cfg("blur"), cam, Nobody(), overlay=overlay)
     c.start()
@@ -130,8 +134,9 @@ def case_blank_keeps_existing_cover() -> bool:
     return ok
 
 
-def case_dark_room_still_pauses() -> bool:
+def case_dark_room_uses_idle_guard() -> bool:
     off_calls.clear()
+    screen_mod.last_input_idle_seconds = lambda: 0.1
     cam = Camera()
     cam.frame = DARK_NOISY
     c = PresenceController(base_cfg("off"), cam, Nobody())
@@ -139,6 +144,8 @@ def case_dark_room_still_pauses() -> bool:
     ok = wait_for(lambda: c.state is State.DISARMED, 6.0)
     time.sleep(1.5)
     ok = ok and not off_calls
+    screen_mod.last_input_idle_seconds = lambda: 999.0
+    ok = ok and wait_for(lambda: bool(off_calls), 4.0)
     print(f"[off] dark noisy room  : state={c.state.name} off_calls={len(off_calls)} "
           f"detail={c.detail!r} -> {'ok' if ok else 'FAIL'}")
     c.stop()
@@ -148,9 +155,9 @@ def case_dark_room_still_pauses() -> bool:
 
 def main() -> int:
     results = [
-        case_blank_never_conceals(),
+        case_blank_uses_idle_guard(),
         case_blank_keeps_existing_cover(),
-        case_dark_room_still_pauses(),
+        case_dark_room_uses_idle_guard(),
     ]
     ok = all(results)
     print("RESULT:", "ok" if ok else "FAIL")
